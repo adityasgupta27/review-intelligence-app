@@ -1,0 +1,22 @@
+# Python virtual environments and generated files
+.venv*/
+venv/
+env/
+__pycache__/
+*.py[cod]
+
+# Local review data, credentials, and secret files
+/data/
+*.sqlite3
+*.db
+*.p8
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Operating-system files
+Thumbs.db
+.DS_Store
