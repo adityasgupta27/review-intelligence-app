@@ -18,6 +18,7 @@ from review_intel.play_store import (
 )
 from review_intel.source_urls import parse_app_store_url, parse_csv_source_url, parse_reddit_url
 from review_intel.sentiment import MODEL_NAME, SentimentModelError, classify_texts
+from review_intel.themes import THEME_LIBRARY, analyze_review_themes
 
 
 COUNTRY_CODE = "in"
@@ -708,6 +709,107 @@ if app_id:
                         ),
                         use_container_width=True,
                     )
+
+            st.subheader("Key phrases and themes")
+            st.caption(
+                "A caregiving-focused starter phrase library checks saved reviews locally, separately "
+                "from the overall sentiment model. Counts are "
+                "distinct reviews, not repeated word occurrences; a review may appear under several "
+                "themes. Polarity and resolution are heuristic cues, so inspect the excerpts."
+            )
+            theme_summary, phrase_summary, theme_evidence = analyze_review_themes(
+                frame.to_dict(orient="records")
+            )
+            if not theme_summary:
+                st.info(
+                    "No starter-library phrases matched this sample. This does not mean there are no "
+                    "concerns; the phrase lists can be expanded in `review_intel/themes.py`."
+                )
+            else:
+                summary_frame = pd.DataFrame(theme_summary).rename(
+                    columns={
+                        "theme": "Theme",
+                        "severity": "Attention level",
+                        "negative_reviews": "Negative reviews",
+                        "positive_reviews": "Positive reviews",
+                        "mixed_reviews": "Mixed reviews",
+                        "unclear_reviews": "Unclear mentions",
+                        "reviews_with_theme": "Reviews mentioning theme",
+                        "sample_share_pct": "Share of sample (%)",
+                    }
+                )
+                st.dataframe(summary_frame, use_container_width=True, hide_index=True)
+
+                with st.expander("Important phrases", expanded=False):
+                    phrase_frame = pd.DataFrame(phrase_summary).rename(
+                        columns={
+                            "theme": "Theme",
+                            "phrase": "Matched phrase",
+                            "negative_reviews": "Negative reviews",
+                            "positive_reviews": "Positive reviews",
+                            "mixed_reviews": "Mixed reviews",
+                            "unclear_reviews": "Unclear mentions",
+                            "reviews": "Reviews mentioning phrase",
+                        }
+                    )
+                    st.dataframe(phrase_frame, use_container_width=True, hide_index=True)
+
+                with st.expander("Review excerpts and context", expanded=False):
+                    polarity_labels = {
+                        "negative": "Negative",
+                        "positive": "Positive",
+                        "mixed": "Mixed",
+                        "unclear": "Unclear",
+                    }
+                    selected_polarities = st.multiselect(
+                        "Show mention types",
+                        options=list(polarity_labels),
+                        default=list(polarity_labels),
+                        format_func=lambda value: polarity_labels[value],
+                        key="theme-polarity-filter-v1",
+                    )
+                    selected_themes = st.multiselect(
+                        "Show themes",
+                        options=[item["theme"] for item in THEME_LIBRARY],
+                        default=[item["theme"] for item in theme_summary],
+                        key="theme-category-filter-v1",
+                    )
+                    evidence_frame = pd.DataFrame(theme_evidence)
+                    evidence_frame = evidence_frame[
+                        evidence_frame["polarity"].isin(selected_polarities)
+                        & evidence_frame["theme"].isin(selected_themes)
+                    ]
+                    evidence_columns = [
+                        "review_date",
+                        "rating",
+                        "theme",
+                        "severity",
+                        "polarity",
+                        "target",
+                        "resolution",
+                        "phrases",
+                        "excerpt",
+                    ]
+                    if evidence_frame.empty:
+                        st.info("No matching excerpts for these filters.")
+                    else:
+                        st.dataframe(
+                            evidence_frame[evidence_columns].rename(
+                                columns={
+                                    "review_date": "Date",
+                                    "rating": "Stars",
+                                    "theme": "Theme",
+                                    "severity": "Attention level",
+                                    "polarity": "Context label",
+                                    "target": "Likely target",
+                                    "resolution": "Resolution cue",
+                                    "phrases": "Matched phrases",
+                                    "excerpt": "Review excerpt",
+                                }
+                            ),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
 
             st.subheader("Possible anomaly signals")
             signals = find_anomaly_signals(frame.to_dict(orient="records"))

@@ -34,6 +34,7 @@ For Reddit CSV files, use `rating` or `stars` only if the source truly contains 
 ## Analysis and limitations
 
 - Sentiment runs locally using the existing English, Hindi, and Hinglish-capable model. The model describes wording, not a reviewer's intent.
+- **Key phrases and themes:** A local caregiving-focused starter library groups candidate phrases into fraud/honesty, safety/trust, caregiver quality, attendance, refunds, placement, support, replacement, promises, pricing, and app issues. The dashboard counts distinct saved reviews per theme and phrase, shows each theme's share of the current sample, separates positive, negative, mixed, and unclear context, and shows excerpts with likely target and resolution cues. A review may count under multiple themes. These are explainable heuristics, not verified allegations or a complete complaint detector. Expand the phrase lists in `review_intel/themes.py` as you review real examples. Theme results are calculated from saved reviews on each page load and are not stored in the database.
 - Sources without star ratings, such as Reddit, show text-sentiment counts and omit star charts.
 - A star/text mismatch, repeated text, or volume spike is a clue for human review, not proof of manipulation.
 - Rating charts describe reviews with written text that were collected or imported. They do not represent all rating-only submissions.
@@ -61,5 +62,6 @@ review_intel/app_store.py    App Store Connect API collector
 review_intel/source_urls.py  URL validation for review sources
 review_intel/database.py     Local SQLite storage and rating migration
 review_intel/sentiment.py    Local sentiment model wrapper
+review_intel/themes.py       Caregiving phrase categories and context cues
 review_intel/anomalies.py    Human-review pattern signals
 ```
