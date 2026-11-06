@@ -1,89 +1,226 @@
 from __future__ import annotations
 
 import sqlite3
+import os
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATABASE = PROJECT_ROOT / "data" / "review_intelligence.sqlite3"
 
 
-def _connect(database_path: Path | str = DEFAULT_DATABASE) -> sqlite3.Connection:
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(PROJECT_ROOT / ".env")
+except ImportError:
+    if (PROJECT_ROOT / ".env").exists():
+        raise RuntimeError(
+            "The project has a .env file but python-dotenv is missing. "
+            "Install the project requirements before starting the app."
+        )
+
+
+class DatabaseConfigurationError(RuntimeError):
+    """A missing or invalid database configuration."""
+
+
+class _PostgresConnection:
+    """Small adapter that keeps the existing SQL helpers backend-neutral."""
+
+    def __init__(self, connection: Any) -> None:
+        self._connection = connection
+        self._total_changes = 0
+
+    @property
+    def total_changes(self) -> int:
+        return self._total_changes
+
+    def execute(self, statement: str, parameters: tuple[Any, ...] = ()) -> Any:
+        cursor = self._connection.execute(statement.replace("?", "%s"), parameters)
+        self._total_changes += max(cursor.rowcount, 0)
+        return cursor
+
+    def executemany(self, statement: str, parameters: list[tuple[Any, ...]]) -> Any:
+        cursor = self._connection.cursor()
+        cursor.executemany(statement.replace("?", "%s"), parameters)
+        self._total_changes += max(cursor.rowcount, 0)
+        return cursor
+
+
+def _configured_backend() -> str:
+    requested = os.getenv("REVIEW_DB_BACKEND", "").strip().lower()
+    if requested:
+        if requested not in {"sqlite", "supabase"}:
+            raise DatabaseConfigurationError(
+                "REVIEW_DB_BACKEND must be either 'sqlite' or 'supabase'."
+            )
+        return requested
+    return "supabase" if os.getenv("SUPABASE_DB_URL", "").strip() else "sqlite"
+
+
+def _uses_supabase(
+    database_path: Path | str = DEFAULT_DATABASE,
+    *,
+    force_sqlite: bool = False,
+) -> bool:
+    if force_sqlite or Path(database_path).resolve() != DEFAULT_DATABASE.resolve():
+        return False
+    backend = _configured_backend()
+    if backend == "supabase" and not os.getenv("SUPABASE_DB_URL", "").strip():
+        raise DatabaseConfigurationError(
+            "Supabase is selected, but SUPABASE_DB_URL is missing. Copy .env.example to .env "
+            "and add the database connection string from your Supabase project's Connect panel."
+        )
+    return backend == "supabase"
+
+
+def get_backend_name() -> str:
+    if _configured_backend() == "supabase":
+        return "Supabase Postgres"
+    return "Local SQLite"
+
+
+def _supabase_connection_string() -> str:
+    connection_string = os.getenv("SUPABASE_DB_URL", "").strip()
+    if not connection_string:
+        raise DatabaseConfigurationError("SUPABASE_DB_URL is not set.")
+    if "sslmode=" not in connection_string.lower():
+        separator = "&" if "?" in connection_string else "?"
+        connection_string = f"{connection_string}{separator}sslmode=require"
+    return connection_string
+
+
+@lru_cache(maxsize=2)
+def _postgres_pool(connection_string: str) -> Any:
+    try:
+        from psycopg.rows import dict_row
+        from psycopg_pool import ConnectionPool
+    except ImportError as exc:
+        raise DatabaseConfigurationError(
+            "Supabase support needs psycopg. Install the project requirements, then restart the app."
+        ) from exc
+
+    pool = ConnectionPool(
+        conninfo=connection_string,
+        min_size=1,
+        max_size=3,
+        timeout=15,
+        kwargs={"row_factory": dict_row, "connect_timeout": 10},
+        open=False,
+    )
+    try:
+        pool.open(wait=True, timeout=15)
+    except Exception as exc:
+        pool.close()
+        raise DatabaseConfigurationError(
+            "Could not connect to Supabase. Check the connection string in .env and confirm "
+            f"the project is active. Details: {exc}"
+        ) from exc
+    return pool
+
+
+@contextmanager
+def _connect(
+    database_path: Path | str = DEFAULT_DATABASE,
+    *,
+    force_sqlite: bool = False,
+) -> Iterator[Any]:
+    if _uses_supabase(database_path, force_sqlite=force_sqlite):
+        pool = _postgres_pool(_supabase_connection_string())
+        with pool.connection(timeout=15) as connection:
+            yield _PostgresConnection(connection)
+        return
+
     path = Path(database_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
-    return connection
+    try:
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def initialize_database(database_path: Path | str = DEFAULT_DATABASE) -> None:
-    with _connect(database_path) as connection:
-        connection.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS sources (
-                source_key TEXT PRIMARY KEY,
-                app_id TEXT NOT NULL,
-                app_url TEXT NOT NULL,
-                country TEXT NOT NULL,
-                language TEXT NOT NULL,
-                device TEXT NOT NULL DEFAULT 'android',
-                tracking_started_at TEXT NOT NULL,
-                last_synced_at TEXT,
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS reviews (
-                source_key TEXT NOT NULL,
-                review_id TEXT NOT NULL,
-                rating INTEGER,
-                review_text TEXT NOT NULL,
-                review_title TEXT,
-                review_date TEXT,
-                language TEXT,
-                app_version TEXT,
-                sentiment TEXT,
-                sentiment_score REAL,
-                sentiment_model TEXT,
-                collected_at TEXT NOT NULL,
-                PRIMARY KEY (source_key, review_id),
-                FOREIGN KEY (source_key) REFERENCES sources(source_key)
-                    ON DELETE CASCADE
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_reviews_date
-                ON reviews(review_date);
-            CREATE INDEX IF NOT EXISTS idx_sources_app
-                ON sources(app_id);
-
-            CREATE TABLE IF NOT EXISTS refresh_runs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                source_key TEXT NOT NULL,
-                started_at TEXT NOT NULL,
-                finished_at TEXT NOT NULL,
-                review_count INTEGER NOT NULL,
-                credits_used REAL,
-                status TEXT NOT NULL,
-                detail TEXT,
-                FOREIGN KEY (source_key) REFERENCES sources(source_key)
-                    ON DELETE CASCADE
-            );
-            """
-        )
-        review_columns = connection.execute("PRAGMA table_info(reviews)").fetchall()
-        rating_column = next((column for column in review_columns if column["name"] == "rating"), None)
-        if rating_column and rating_column["notnull"]:
-            connection.execute("BEGIN")
-            connection.execute("ALTER TABLE reviews RENAME TO reviews_before_optional_rating")
-            connection.execute(
+def initialize_database(
+    database_path: Path | str = DEFAULT_DATABASE,
+    *,
+    force_sqlite: bool = False,
+) -> None:
+    use_supabase = _uses_supabase(database_path, force_sqlite=force_sqlite)
+    with _connect(database_path, force_sqlite=force_sqlite) as connection:
+        if use_supabase:
+            postgres_schema = (
+                """CREATE TABLE IF NOT EXISTS sources (
+                    source_key TEXT PRIMARY KEY,
+                    app_id TEXT NOT NULL,
+                    app_url TEXT NOT NULL,
+                    country TEXT NOT NULL,
+                    language TEXT NOT NULL,
+                    device TEXT NOT NULL DEFAULT 'android',
+                    tracking_started_at TEXT NOT NULL,
+                    last_synced_at TEXT,
+                    created_at TEXT NOT NULL
+                )""",
+                """CREATE TABLE IF NOT EXISTS reviews (
+                    source_key TEXT NOT NULL REFERENCES sources(source_key) ON DELETE CASCADE,
+                    review_id TEXT NOT NULL,
+                    rating INTEGER,
+                    review_text TEXT NOT NULL,
+                    review_title TEXT,
+                    review_date TEXT,
+                    language TEXT,
+                    app_version TEXT,
+                    sentiment TEXT,
+                    sentiment_score REAL,
+                    sentiment_model TEXT,
+                    collected_at TEXT NOT NULL,
+                    PRIMARY KEY (source_key, review_id)
+                )""",
+                """CREATE TABLE IF NOT EXISTS refresh_runs (
+                    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                    source_key TEXT NOT NULL REFERENCES sources(source_key) ON DELETE CASCADE,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL,
+                    review_count INTEGER NOT NULL,
+                    credits_used REAL,
+                    status TEXT NOT NULL,
+                    detail TEXT
+                )""",
+                """CREATE INDEX IF NOT EXISTS idx_reviews_date ON reviews(review_date)""",
+                """CREATE INDEX IF NOT EXISTS idx_sources_app ON sources(app_id)""",
+            )
+            for statement in postgres_schema:
+                connection.execute(statement)
+        else:
+            connection.executescript(
                 """
-                CREATE TABLE reviews (
+                CREATE TABLE IF NOT EXISTS sources (
+                    source_key TEXT PRIMARY KEY,
+                    app_id TEXT NOT NULL,
+                    app_url TEXT NOT NULL,
+                    country TEXT NOT NULL,
+                    language TEXT NOT NULL,
+                    device TEXT NOT NULL DEFAULT 'android',
+                    tracking_started_at TEXT NOT NULL,
+                    last_synced_at TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS reviews (
                     source_key TEXT NOT NULL,
                     review_id TEXT NOT NULL,
                     rating INTEGER,
@@ -99,27 +236,73 @@ def initialize_database(database_path: Path | str = DEFAULT_DATABASE) -> None:
                     PRIMARY KEY (source_key, review_id),
                     FOREIGN KEY (source_key) REFERENCES sources(source_key)
                         ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_reviews_date
+                    ON reviews(review_date);
+                CREATE INDEX IF NOT EXISTS idx_sources_app
+                    ON sources(app_id);
+
+                CREATE TABLE IF NOT EXISTS refresh_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_key TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL,
+                    review_count INTEGER NOT NULL,
+                    credits_used REAL,
+                    status TEXT NOT NULL,
+                    detail TEXT,
+                    FOREIGN KEY (source_key) REFERENCES sources(source_key)
+                        ON DELETE CASCADE
+                );
+                """
+            )
+            review_columns = connection.execute("PRAGMA table_info(reviews)").fetchall()
+            rating_column = next(
+                (column for column in review_columns if column["name"] == "rating"), None
+            )
+            if rating_column and rating_column["notnull"]:
+                connection.execute("BEGIN")
+                connection.execute("ALTER TABLE reviews RENAME TO reviews_before_optional_rating")
+                connection.execute(
+                    """
+                    CREATE TABLE reviews (
+                        source_key TEXT NOT NULL,
+                        review_id TEXT NOT NULL,
+                        rating INTEGER,
+                        review_text TEXT NOT NULL,
+                        review_title TEXT,
+                        review_date TEXT,
+                        language TEXT,
+                        app_version TEXT,
+                        sentiment TEXT,
+                        sentiment_score REAL,
+                        sentiment_model TEXT,
+                        collected_at TEXT NOT NULL,
+                        PRIMARY KEY (source_key, review_id),
+                        FOREIGN KEY (source_key) REFERENCES sources(source_key)
+                            ON DELETE CASCADE
+                    )
+                    """
                 )
-                """
-            )
-            connection.execute(
-                """
-                INSERT INTO reviews (
-                    source_key, review_id, rating, review_text, review_title,
-                    review_date, language, app_version, sentiment, sentiment_score,
-                    sentiment_model, collected_at
+                connection.execute(
+                    """
+                    INSERT INTO reviews (
+                        source_key, review_id, rating, review_text, review_title,
+                        review_date, language, app_version, sentiment, sentiment_score,
+                        sentiment_model, collected_at
+                    )
+                    SELECT source_key, review_id, rating, review_text, review_title,
+                           review_date, language, app_version, sentiment, sentiment_score,
+                           sentiment_model, collected_at
+                    FROM reviews_before_optional_rating
+                    """
                 )
-                SELECT source_key, review_id, rating, review_text, review_title,
-                       review_date, language, app_version, sentiment, sentiment_score,
-                       sentiment_model, collected_at
-                FROM reviews_before_optional_rating
-                """
-            )
-            connection.execute("DROP TABLE reviews_before_optional_rating")
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS idx_reviews_date ON reviews(review_date)"
-            )
-            connection.commit()
+                connection.execute("DROP TABLE reviews_before_optional_rating")
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_reviews_date ON reviews(review_date)"
+                )
+                connection.commit()
 
         connection.execute(
             """
@@ -137,10 +320,11 @@ def initialize_database(database_path: Path | str = DEFAULT_DATABASE) -> None:
         # older per-feed copies are collapsed into one app-level review row.
         connection.execute(
             """
-            INSERT OR IGNORE INTO review_feed_memberships (
+            INSERT INTO review_feed_memberships (
                 source_key, review_id, first_seen_at
             )
-            SELECT source_key, review_id, collected_at FROM reviews
+            SELECT source_key, review_id, collected_at FROM reviews WHERE 1 = 1
+            ON CONFLICT DO NOTHING
             """
         )
 
@@ -158,7 +342,7 @@ def initialize_database(database_path: Path | str = DEFAULT_DATABASE) -> None:
             ORDER BY s.app_id, r.review_id, r.collected_at DESC, r.source_key
             """
         ).fetchall()
-        duplicates_by_identity: dict[tuple[str, str], list[sqlite3.Row]] = {}
+        duplicates_by_identity: dict[tuple[str, str], list[Any]] = {}
         for row in duplicate_rows:
             identity = (row["app_id"], row["review_id"])
             duplicates_by_identity.setdefault(identity, []).append(row)
@@ -253,11 +437,20 @@ def get_reviews(
     app_id: str,
     database_path: Path | str = DEFAULT_DATABASE,
 ) -> list[dict[str, Any]]:
-    with _connect(database_path) as connection:
-        rows = connection.execute(
-            """
-            SELECT r.*, s.app_id, s.country, s.language AS source_language,
-                   s.device, s.app_url,
+    if _uses_supabase(database_path):
+        feed_aggregation = """
+                   (
+                       SELECT STRING_AGG(DISTINCT feed_source.country || '|' || feed_source.language, ',')
+                       FROM review_feed_memberships AS membership
+                       JOIN sources AS feed_source
+                           ON feed_source.source_key = membership.source_key
+                       WHERE membership.review_id = r.review_id
+                         AND feed_source.app_id = s.app_id
+                         AND feed_source.device = s.device
+                   ) AS source_feeds
+        """
+    else:
+        feed_aggregation = """
                    (
                        SELECT GROUP_CONCAT(feed_labels.feed, ',')
                        FROM (
@@ -270,6 +463,13 @@ def get_reviews(
                              AND feed_source.device = s.device
                        ) AS feed_labels
                    ) AS source_feeds
+        """
+    with _connect(database_path) as connection:
+        rows = connection.execute(
+            f"""
+            SELECT r.*, s.app_id, s.country, s.language AS source_language,
+                   s.device, s.app_url,
+                   {feed_aggregation}
             FROM reviews AS r
             JOIN sources AS s ON s.source_key = r.source_key
             WHERE s.app_id = ?
@@ -379,13 +579,66 @@ def upsert_reviews(
             changed_reviews += connection.total_changes - before_review
             connection.execute(
                 """
-                INSERT OR IGNORE INTO review_feed_memberships (
+                INSERT INTO review_feed_memberships (
                     source_key, review_id, first_seen_at
                 ) VALUES (?, ?, ?)
+                ON CONFLICT DO NOTHING
                 """,
                 (key, review_id, collected_at),
             )
     return changed_reviews
+
+
+def copy_sqlite_to_supabase(
+    database_path: Path | str = DEFAULT_DATABASE,
+) -> dict[str, int]:
+    """Copy local review data to Supabase once, retaining the original SQLite file."""
+    if _configured_backend() != "supabase":
+        raise DatabaseConfigurationError(
+            "Select Supabase with REVIEW_DB_BACKEND=supabase and set SUPABASE_DB_URL before migrating."
+        )
+
+    initialize_database(database_path, force_sqlite=True)
+    initialize_database()
+
+    table_columns = {
+        "sources": (
+            "source_key, app_id, app_url, country, language, device, "
+            "tracking_started_at, last_synced_at, created_at"
+        ),
+        "reviews": (
+            "source_key, review_id, rating, review_text, review_title, review_date, "
+            "language, app_version, sentiment, sentiment_score, sentiment_model, collected_at"
+        ),
+        "review_feed_memberships": "source_key, review_id, first_seen_at",
+        "refresh_runs": (
+            "id, source_key, started_at, finished_at, review_count, credits_used, status, detail"
+        ),
+    }
+    copied: dict[str, int] = {}
+    with _connect(database_path, force_sqlite=True) as local, _connect() as remote:
+        for table, columns in table_columns.items():
+            column_names = [column.strip() for column in columns.split(",")]
+            local_rows = local.execute(f"SELECT {columns} FROM {table}").fetchall()
+            placeholders = ", ".join("?" for _ in column_names)
+            before_copy = remote.total_changes
+            if local_rows:
+                remote.executemany(
+                    f"INSERT INTO {table} ({columns}) VALUES ({placeholders}) ON CONFLICT DO NOTHING",
+                    [tuple(row[column] for column in column_names) for row in local_rows],
+                )
+            copied[table] = remote.total_changes - before_copy
+
+        remote.execute(
+            """
+            SELECT setval(
+                pg_get_serial_sequence('refresh_runs', 'id'),
+                COALESCE(MAX(id), 1),
+                MAX(id) IS NOT NULL
+            ) FROM refresh_runs
+            """
+        )
+    return copied
 
 
 def save_sentiment(

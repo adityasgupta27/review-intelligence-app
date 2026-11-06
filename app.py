@@ -54,7 +54,26 @@ st.set_page_config(
     page_icon="📊",
     layout="wide",
 )
-db.initialize_database()
+
+
+@st.cache_resource
+def initialize_database_once() -> None:
+    db.initialize_database()
+
+
+try:
+    initialize_database_once()
+except db.DatabaseConfigurationError as exc:
+    st.error(str(exc))
+    st.info(
+        "To keep using the app on this computer, set REVIEW_DB_BACKEND=sqlite in your .env file. "
+        "To use Supabase, add the database connection string from your Supabase project's Connect panel."
+    )
+    st.stop()
+except Exception as exc:
+    st.error(f"The {db.get_backend_name()} database could not be initialized: {exc}")
+    st.info("Check your database settings and internet connection, then restart the app.")
+    st.stop()
 
 
 def parse_play_store_app_id(value: str) -> tuple[str | None, str]:
@@ -125,9 +144,13 @@ def render_download_button(frame: pd.DataFrame, app_id: str) -> None:
 
 
 with st.sidebar:
-    st.header("Free local app")
+    st.header("Review data storage")
     st.caption("No paid review-data service is used.")
-    st.caption("Reviews and analysis are saved on this computer.")
+    st.caption(f"Database: {db.get_backend_name()}")
+    if db.get_backend_name() == "Supabase Postgres":
+        st.caption("Reviews are saved in your Supabase project; analysis runs locally.")
+    else:
+        st.caption("Reviews and analysis are saved on this computer.")
 
 st.title("Review Intelligence")
 st.write(

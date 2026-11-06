@@ -1,6 +1,34 @@
 # Review Intelligence
 
-A local dashboard for sentiment and review-pattern analysis. It keeps Google Play collection, adds Apple App Store Connect reviews for apps in your account, and supports CSV imports for Google Business Profile, Reddit, and other public sources. Analysis and SQLite storage stay on your computer; no paid review-data provider is used.
+A dashboard for sentiment and review-pattern analysis. It keeps Google Play collection, adds Apple App Store Connect reviews for apps in your account, and supports CSV imports for Google Business Profile, Reddit, and other public sources. It can save data to a local SQLite database or your own Supabase Postgres project; no paid review-data provider is used.
+
+## Supabase database setup
+
+Supabase is optional. Without a `.env` file, the app continues to use the existing local SQLite database. To store new reviews in Supabase:
+
+1. Create a Supabase project. Its free plan is suitable for a small personal MVP, but has database size and inactivity limits; check [current Supabase pricing](https://supabase.com/pricing) before relying on it for long-term storage.
+2. In the Supabase dashboard, open **Connect** and copy the **Session pooler** connection string. This connection type works well from a local Windows computer and uses port `5432`. The code requires an encrypted connection.
+3. In VS Code, copy `.env.example` to a new file named `.env` in the project folder. Replace the example `SUPABASE_DB_URL` with the complete connection string from Supabase, including the actual password. If the password contains special URL characters, URL-encode it. Keep `.env` private; it is excluded from Git. Do not paste the database password into chat or commit it to GitHub.
+4. Install the added packages and start the app in the same virtual environment you normally use:
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   .\.venv\Scripts\python.exe -m streamlit run app.py
+   ```
+
+   If your environment is named `.venv-1`, replace `.venv` with `.venv-1` in both commands. The app creates its tables in Supabase on its first launch. The sidebar shows whether the active database is local SQLite or Supabase.
+
+### Copy your existing SQLite data to Supabase
+
+The app does not automatically upload old local data. To copy the local sources, reviews, saved sentiment, feed memberships, and refresh history once, first complete the `.env` setup above, then run this from the project folder:
+
+```powershell
+.\.venv\Scripts\python.exe -m review_intel.migrate_sqlite
+```
+
+Use `.venv-1` in the command if that is your environment name. The migration is safe to repeat: rows already present in Supabase are left as they are, and the local SQLite file is kept. The app then reads and writes Supabase while the `.env` file selects it. To switch back to local SQLite, change `REVIEW_DB_BACKEND=sqlite` in `.env` (or remove the Supabase settings) and restart the app.
+
+This is a local app using a database connection string with database-level access. Keep that password secret and do not deploy this setup by putting the connection string in browser code. For a future hosted/public version, use a server-side service with restricted database permissions and an access-control plan.
 
 ## Sources
 
@@ -50,7 +78,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
-If you already have `.venv`, don't recreate it; run the `pip install -r requirements.txt` command to install the new Apple API packages, then run Streamlit. Keep the terminal open while using the dashboard. Stop the app with **Ctrl+C**.
+If you already have `.venv`, don't recreate it; run the `pip install -r requirements.txt` command to install the current packages, then run Streamlit. Keep the terminal open while using the dashboard. Stop the app with **Ctrl+C**.
 
 ## Project layout
 
@@ -59,7 +87,8 @@ app.py                       Streamlit interface
 review_intel/play_store.py   Google Play collector and review normalization
 review_intel/app_store.py    App Store Connect API collector
 review_intel/source_urls.py  URL validation for review sources
-review_intel/database.py     Local SQLite storage and rating migration
+review_intel/database.py     SQLite/Supabase storage and schema setup
+review_intel/migrate_sqlite.py One-time copy from SQLite to Supabase
 review_intel/sentiment.py    Local sentiment model wrapper
 review_intel/anomalies.py    Human-review pattern signals
 ```
