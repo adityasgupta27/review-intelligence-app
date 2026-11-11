@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import os
+import json
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -316,6 +317,18 @@ def initialize_database(
             )
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS play_store_metrics (
+                app_id TEXT PRIMARY KEY,
+                checked_at TEXT NOT NULL,
+                average_rating REAL,
+                rating_count INTEGER,
+                installs_display TEXT,
+                histogram_json TEXT NOT NULL
+            )
+            """
+        )
         # Preserve which storefront/language feeds returned each review when
         # older per-feed copies are collapsed into one app-level review row.
         connection.execute(
@@ -480,6 +493,55 @@ def get_reviews(
     return [dict(row) for row in rows]
 
 
+def save_play_store_metrics(
+    app_id: str,
+    metrics: dict[str, Any],
+    database_path: Path | str = DEFAULT_DATABASE,
+) -> None:
+    with _connect(database_path) as connection:
+        connection.execute(
+            """
+            INSERT INTO play_store_metrics (
+                app_id, checked_at, average_rating, rating_count,
+                installs_display, histogram_json
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(app_id) DO UPDATE SET
+                checked_at = excluded.checked_at,
+                average_rating = excluded.average_rating,
+                rating_count = excluded.rating_count,
+                installs_display = excluded.installs_display,
+                histogram_json = excluded.histogram_json
+            """,
+            (
+                app_id,
+                utc_now(),
+                metrics.get("average_rating"),
+                metrics.get("rating_count"),
+                metrics.get("installs_display"),
+                json.dumps(metrics.get("histogram") or [0, 0, 0, 0, 0]),
+            ),
+        )
+
+
+def get_play_store_metrics(
+    app_id: str,
+    database_path: Path | str = DEFAULT_DATABASE,
+) -> dict[str, Any] | None:
+    with _connect(database_path) as connection:
+        row = connection.execute(
+            "SELECT * FROM play_store_metrics WHERE app_id = ?",
+            (app_id,),
+        ).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    try:
+        result["histogram"] = json.loads(result.pop("histogram_json"))
+    except (TypeError, json.JSONDecodeError):
+        result["histogram"] = [0, 0, 0, 0, 0]
+    return result
+
+
 def upsert_reviews(
     key: str,
     reviews: list[dict[str, Any]],
@@ -605,6 +667,9 @@ def copy_sqlite_to_supabase(
         "sources": (
             "source_key, app_id, app_url, country, language, device, "
             "tracking_started_at, last_synced_at, created_at"
+        ),
+        "play_store_metrics": (
+            "app_id, checked_at, average_rating, rating_count, installs_display, histogram_json"
         ),
         "reviews": (
             "source_key, review_id, rating, review_text, review_title, review_date, "

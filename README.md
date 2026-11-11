@@ -1,94 +1,74 @@
 # Review Intelligence
 
-A dashboard for sentiment and review-pattern analysis. It keeps Google Play collection, adds Apple App Store Connect reviews for apps in your account, and supports CSV imports for Google Business Profile, Reddit, and other public sources. It can save data to a local SQLite database or your own Supabase Postgres project; no paid review-data provider is used.
+A beginner-friendly Streamlit dashboard for collecting Google Play reviews and examining review sentiment. The app stores review data in local SQLite by default or in your Supabase Postgres project when configured. Sentiment, keyword, theme, and anomaly analysis run locally.
+
+## Channels in this version
+
+- **Google Play:** Active. Paste a Play Store listing URL or upload a CSV. The app automatically requests India-English, US-English, UK-English, and India-Hindi feeds. Hinglish is not a separate Play Store feed; Hinglish wording may occur in those reviews and is handled by the local sentiment model.
+- **Google Business Profile:** Displayed as a placeholder. URL fetching and CSV import are not enabled yet.
+- **Justdial:** Displayed as a placeholder. URL fetching and CSV import are not enabled yet.
+
+Google Play review collection uses an unofficial open-source scraper and an undocumented endpoint. It may be blocked, change, or stop working, and may conflict with Google's instructions. The app does not hide or bypass blocks.
+
+## Using the dashboard
+
+1. Choose Google Play, Google Business Profile, or Justdial. Only Google Play is active.
+2. For Google Play, provide either a listing URL/package ID or a CSV file, then click **Use source**. Use one input at a time.
+3. Set the review count from zero to the maximum available. For a URL, the limit is **500 newest reviews per feed** across four automatic Play Store requests (India-English, US-English, UK-English, and India-Hindi), or up to **2,000 feed results** in a fetch. The same review can appear in more than one feed, so the number of unique saved reviews can be lower. This does not guarantee the full lifetime history. For a CSV, **All uploaded reviews** means every usable row in the file; there is no app-side row cap.
+4. Click **Fetch reviews and analyze** or **Import reviews and analyze**. The app stores the reviews and automatically runs the local sentiment analysis.
+
+For CSV imports, a review-text column such as review_text or content is required. review_id, rating or stars, review_date or date, and language are optional. Rows with real review IDs are more reliable on repeat imports.
+
+## Dashboard figures
+
+- **Play Store installs** uses the public install range, for example 1,000,000+; it is not an exact download count.
+- **Average store rating**, **All star ratings**, and the star histogram come from the India-English Play Store listing summary. They include people who left a rating without writing a review.
+- **Collected written reviews** counts distinct saved reviews, with overlapping Play Store feeds deduplicated.
+- **English, Hindi, and Hinglish written reviews** are grouped by review text. India, US, and UK English feeds all contribute to the single English count. Hindi and Hinglish labels are heuristic: Hinglish is recognized from mixed Devanagari/Latin script or the supplied Romanized Hindi markers.
+- **Positive and negative keywords** uses the supplied curated lists, including English and Romanized Hindi terms. Each keyword count is the number of distinct saved reviews containing that word or phrase; repeating it in the same review counts once. Counts are also split into English, Hindi, and Hinglish. A list match is not a model sentiment judgment; negation and context can change meaning.
+- **Keyword search** returns all saved reviews for the selected app that contain the entered word or phrase.
+- **Key phrases and themes** continues to use the caregiving-focused starter library. **Review excerpts and context** remains available in its expander.
+- Individual review tables are hidden to reduce clutter. A collapsed export section is available if you need the collected text.
 
 ## Supabase database setup
 
-Supabase is optional. Without a `.env` file, the app continues to use the existing local SQLite database. To store new reviews in Supabase:
+Supabase is optional. Without a .env file, the app uses the local SQLite database. To use Supabase:
 
-1. Create a Supabase project. Its free plan is suitable for a small personal MVP, but has database size and inactivity limits; check [current Supabase pricing](https://supabase.com/pricing) before relying on it for long-term storage.
-2. In the Supabase dashboard, open **Connect** and copy the **Session pooler** connection string. This connection type works well from a local Windows computer and uses port `5432`. The code requires an encrypted connection.
-3. In VS Code, copy `.env.example` to a new file named `.env` in the project folder. Replace the example `SUPABASE_DB_URL` with the complete connection string from Supabase, including the actual password. If the password contains special URL characters, URL-encode it. Keep `.env` private; it is excluded from Git. Do not paste the database password into chat or commit it to GitHub.
-4. Install the added packages and start the app in the same virtual environment you normally use:
+1. Create a Supabase project. Its free plan has storage and inactivity limits; check [current pricing](https://supabase.com/pricing) before relying on it for long-term storage.
+2. In the Supabase dashboard, open **Connect** and copy the **Session pooler** connection string. It uses port 5432 and is suitable for local Windows networks that use IPv4.
+3. Copy .env.example to .env in the project folder, then replace the example SUPABASE_DB_URL with your full connection string. Keep .env private; it is excluded from Git. Do not paste the database password into chat or commit it to GitHub.
+4. Install the requirements and start Streamlit using the project's single existing environment:
 
-   ```powershell
-   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-   .\.venv\Scripts\python.exe -m streamlit run app.py
-   ```
+       .\.venv-1\Scripts\python.exe -m pip install -r requirements.txt
+       .\.venv-1\Scripts\python.exe -m streamlit run app.py
 
-   If your environment is named `.venv-1`, replace `.venv` with `.venv-1` in both commands. The app creates its tables in Supabase on its first launch. The sidebar shows whether the active database is local SQLite or Supabase.
+The app creates its tables in Supabase at startup. Its sidebar shows which database is active.
 
-### Copy your existing SQLite data to Supabase
+### Copy existing SQLite data to Supabase
 
-The app does not automatically upload old local data. To copy the local sources, reviews, saved sentiment, feed memberships, and refresh history once, first complete the `.env` setup above, then run this from the project folder:
+The app does not upload old data automatically. After setting up .env, run:
 
-```powershell
-.\.venv\Scripts\python.exe -m review_intel.migrate_sqlite
-```
+       .\.venv-1\Scripts\python.exe -m review_intel.migrate_sqlite
 
-Use `.venv-1` in the command if that is your environment name. The migration is safe to repeat: rows already present in Supabase are left as they are, and the local SQLite file is kept. The app then reads and writes Supabase while the `.env` file selects it. To switch back to local SQLite, change `REVIEW_DB_BACKEND=sqlite` in `.env` (or remove the Supabase settings) and restart the app.
+This copies your sources, written reviews, saved sentiment, feed memberships, refresh history, and Play Store listing metrics. It keeps the original SQLite file. Repeating the migration does not overwrite rows already in Supabase.
 
-This is a local app using a database connection string with database-level access. Keep that password secret and do not deploy this setup by putting the connection string in browser code. For a future hosted/public version, use a server-side service with restricted database permissions and an access-control plan.
+This local app uses a database connection string with database-level access. Keep its password private and do not place it in browser code or a public deployment.
 
-## Sources
+## Run in VS Code
 
-- **Google Play:** Paste an app listing URL or package ID, then select one or more feeds: English (India), English (United States), English (United Kingdom), and Hindi (India). English is the review language (`en`); India/US/UK are separate storefronts. The scraper fetches the selected number of newest written reviews per feed, up to 500 each; it cannot guarantee all historical or worldwide reviews. It uses an undocumented endpoint under a path disallowed by Google's [robots.txt](https://play.google.com/robots.txt), so collection may conflict with Google's instructions, may be blocked, and can stop working. The app does not hide or bypass blocks. CSV import is available if you don't want automated Play Store requests.
-- **Duplicate reviews across Google Play feeds:** The same Play review ID can appear in more than one country/language feed. The app now stores and analyzes that ID once, lists all feeds where it was found, and counts it once in the dashboard. On the next launch, existing duplicate copies are collapsed while their feed associations and any matching sentiment result are retained. Repeated-text signals still count distinct review IDs, so genuinely separate reviews with identical wording remain visible as a pattern.
-- **Google Business Profile:** There is no URL scraper in this app. Google prohibits scraping Maps content for use outside its services ([Maps terms](https://cloud.google.com/maps-platform/terms)). The official [Business Profile API](https://developers.google.com/my-business/content/review-data) is limited to listings you own or are authorized to manage and requires project approval ([prerequisites](https://developers.google.com/my-business/content/prereqs)). Its [content policy](https://developers.google.com/my-business/content/policies) allows only temporary storage of API content for up to 30 days and prohibits manipulating or aggregating that content. Those rules conflict with this app's stored sentiment history and summaries, so an official connector would not make the requested dashboard compliant. Import only data you are permitted to analyze and retain; CSV does not override platform terms.
-- **Apple App Store:** Choose **Apple App Store (managed app)** to fetch reviews for apps available in your App Store Connect account, or **Apple App Store (CSV import)** for public apps outside your account. The API requires an API key and signed requests; Apple App Store Connect access may require [Apple Developer Program membership](https://developer.apple.com/help/account/membership/program-enrollment), currently listed at USD 99/year or local pricing. The app itself is free. It requests up to 500 recent reviews from the selected territory.
-- **Reddit:** There is no page scraper in this app. Reddit's [User Agreement](https://redditinc.com/policies/user-agreement) prohibits scraping without prior written consent. External Data API access requires approval ([developer FAQ](https://developers.reddit.com/docs/guides/faq)), and the [Data API Terms](https://redditinc.com/policies/data-api-terms) restrict use of retrieved content to the approved app use case and limit modification. This app's sentiment analysis and saved refresh history therefore need explicit written authorization from Reddit before an API connector is appropriate. Reddit says remaining public API access will end in March 2027 ([registration/update page](https://developers.reddit.com/app-registration)). If you receive written approval covering collection, sentiment analysis, and retention, we can implement that approved integration. Until then, import only data you are permitted to use; CSV does not override Reddit's terms.
+Open the project folder in VS Code, select **Terminal → New Terminal**, then run:
 
-## Apple App Store Connect setup
+       .\.venv-1\Scripts\python.exe -m streamlit run app.py
 
-1. In App Store Connect, request access to the App Store Connect API and create an API key with review access. Apple explains the process in its [API setup guide](https://developer.apple.com/help/app-store-connect/get-started/app-store-connect-api). API access is for apps in your account, and membership fees may apply if you do not already have access.
-2. Keep the **Issuer ID**, **Key ID**, and downloaded `.p8` private-key file.
-3. In this app, choose **Apple App Store (managed app)**, enter the app's App Store URL or numeric ID, then save those three credentials in the app.
-4. Choose **Fetch recent reviews**. The API key is saved under `data/secrets/` so you don't need to upload it each time. That file is not encrypted; anyone with access to this Windows account can read it. Revoke the key in App Store Connect if it is lost or exposed.
-
-## CSV format
-
-Choose the source type and paste its public URL, then use **Download a blank CSV template**. The file needs a review-text column such as `review_text` or `content`. These optional columns are recognized:
-
-- `review_id` or `id`
-- `rating`, `score`, or `stars` (1–5; optional for Reddit or sources without ratings)
-- `review_date`, `date`, or `created_at`
-- `language` or `lang`
-- `title` or `review_title`
-
-If a review ID is missing, the app derives one from its text, rating, and date. Supplying real IDs makes refreshes more reliable.
-
-For Reddit CSV files, use `rating` or `stars` only if the source truly contains a star rating. A Reddit `score` column usually means votes; the Reddit importer ignores that column so votes are not mistaken for stars.
-
-## Analysis and limitations
-
-- Sentiment runs locally using the existing English, Hindi, and Hinglish-capable model. The model describes wording, not a reviewer's intent.
-- Sources without star ratings, such as Reddit, show text-sentiment counts and omit star charts.
-- A star/text mismatch, repeated text, or volume spike is a clue for human review, not proof of manipulation.
-- Rating charts describe reviews with written text that were collected or imported. They do not represent all rating-only submissions.
-- The existing SQLite database is updated on the next app launch so ratings can be blank for sources that have no star system. Existing collected reviews are retained.
-
-## Install and run in VS Code
-
-In the project folder, open **Terminal → New Terminal** and run:
-
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m streamlit run app.py
-```
-
-If you already have `.venv`, don't recreate it; run the `pip install -r requirements.txt` command to install the current packages, then run Streamlit. Keep the terminal open while using the dashboard. Stop the app with **Ctrl+C**.
+Keep the terminal open while using the dashboard. Stop the app with Ctrl+C. The project keeps .venv-1 as its one virtual environment; do not create another environment for this checkout.
 
 ## Project layout
 
-```text
-app.py                       Streamlit interface
-review_intel/play_store.py   Google Play collector and review normalization
-review_intel/app_store.py    App Store Connect API collector
-review_intel/source_urls.py  URL validation for review sources
-review_intel/database.py     SQLite/Supabase storage and schema setup
-review_intel/migrate_sqlite.py One-time copy from SQLite to Supabase
-review_intel/sentiment.py    Local sentiment model wrapper
-review_intel/anomalies.py    Human-review pattern signals
-```
+    app.py                         Streamlit interface
+    review_intel/play_store.py     Google Play review and listing-metric collector
+    review_intel/keywords.py       English/Hindi/Hinglish keyword counts
+    review_intel/database.py       SQLite/Supabase storage and schema setup
+    review_intel/migrate_sqlite.py One-time copy from SQLite to Supabase
+    review_intel/sentiment.py      Local sentiment model wrapper
+    review_intel/themes.py         Caregiving phrase categories and context cues
+    review_intel/anomalies.py      Human-review pattern signals
