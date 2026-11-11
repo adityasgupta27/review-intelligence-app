@@ -27,6 +27,8 @@ For CSV imports, a review-text column such as review_text or content is required
 - **English, Hindi, and Hinglish written reviews** are grouped by review text. India, US, and UK English feeds all contribute to the single English count. Hindi and Hinglish labels are heuristic: Hinglish is recognized from mixed Devanagari/Latin script or the supplied Romanized Hindi markers.
 - **Positive and negative keywords** uses the supplied curated lists, including English and Romanized Hindi terms. Each keyword count is the number of distinct saved reviews containing that word or phrase; repeating it in the same review counts once. Counts are also split into English, Hindi, and Hinglish. A list match is not a model sentiment judgment; negation and context can change meaning.
 - **Keyword search** returns all saved reviews for the selected app that contain the entered word or phrase.
+- **Compare multiple companies** is available for Google Play. Enter two or more listing URLs, one per line; an optional company label can precede a URL as `Company | URL`. Choose a newest-review limit per feed, then fetch and compare each app's written-review sentiment, store-wide star-rating counts and histogram, and supplied keyword matches by URL. Search a keyword to see the matching reviews for each app. Each app is stored under its own package ID and deduplicated independently.
+- In comparison mode, the selected review limit applies to each of four feeds for each URL (up to 2,000 feed results per company). Google Business Profile and Justdial comparison remain unavailable while those channels are placeholders.
 - **Key phrases and themes** continues to use the caregiving-focused starter library. **Review excerpts and context** remains available in its expander.
 - Individual review tables are hidden to reduce clutter. A collapsed export section is available if you need the collected text.
 
@@ -66,6 +68,7 @@ Keep the terminal open while using the dashboard. Stop the app with Ctrl+C. The 
 
     app.py                         Streamlit interface
     review_intel/play_store.py     Google Play review and listing-metric collector
+    review_intel/comparison.py     Multi-listing input parsing and comparison summaries
     review_intel/keywords.py       English/Hindi/Hinglish keyword counts
     review_intel/database.py       SQLite/Supabase storage and schema setup
     review_intel/migrate_sqlite.py One-time copy from SQLite to Supabase
