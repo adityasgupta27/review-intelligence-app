@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import hashlib
+from io import BytesIO
 from urllib.parse import parse_qs, urlparse
 
 import pandas as pd
@@ -8,15 +10,19 @@ import plotly.express as px
 import streamlit as st
 
 from review_intel import database as db
-from review_intel import app_store
 from review_intel.anomalies import find_anomaly_signals
-from review_intel.app_store import AppStoreCollectionError, fetch_reviews as fetch_app_store_reviews
+from review_intel.keywords import (
+    LANGUAGE_LABELS,
+    count_curated_keywords,
+    detect_review_language,
+    search_reviews_by_keyword,
+)
 from review_intel.play_store import (
     ReviewCollectionError as PlayStoreCollectionError,
+    fetch_app_metrics as fetch_play_store_metrics,
     fetch_reviews as fetch_play_store_reviews,
     normalize_reviews,
 )
-from review_intel.source_urls import parse_app_store_url, parse_csv_source_url, parse_reddit_url
 from review_intel.sentiment import MODEL_NAME, SentimentModelError, classify_texts
 from review_intel.themes import THEME_LIBRARY, analyze_review_themes
 
@@ -29,27 +35,15 @@ LANGUAGE_OPTIONS = {
 PLAY_STORE_COUNTRIES = {"in": "India", "us": "United States", "gb": "United Kingdom"}
 PLAY_STORE_FEEDS = {
     "English (India)": ("in", "en"),
-    "Hindi (India)": ("in", "hi"),
     "English (United States)": ("us", "en"),
     "English (United Kingdom)": ("gb", "en"),
+    "Hindi (India)": ("in", "hi"),
 }
-PLATFORM_OPTIONS = {
+CHANNEL_OPTIONS = {
     "Google Play": "google_play",
-    "Google Business Profile (CSV import)": "google_business_csv",
-    "Apple App Store (managed app)": "apple_app_store",
-    "Apple App Store (CSV import)": "apple_csv",
-    "Reddit (CSV import)": "reddit_csv",
-    "Other public reviews (CSV import)": "other_csv",
+    "Google Business Profile": "google_business",
+    "Justdial": "justdial",
 }
-PLATFORM_DEVICES = {
-    "google_play": "android",
-    "google_business_csv": "google_business",
-    "apple_app_store": "apple_store",
-    "apple_csv": "apple_store_csv",
-    "reddit_csv": "reddit",
-    "other_csv": "csv",
-}
-APPLE_TERRITORIES = {"India": "IND", "United States": "USA", "All territories": ""}
 st.set_page_config(
     page_title="Review Intelligence",
     page_icon="📊",
@@ -58,12 +52,12 @@ st.set_page_config(
 
 
 @st.cache_resource
-def initialize_database_once() -> None:
+def initialize_database_once(schema_revision: int) -> None:
     db.initialize_database()
 
 
 try:
-    initialize_database_once()
+    initialize_database_once(schema_revision=1)
 except db.DatabaseConfigurationError as exc:
     st.error(str(exc))
     st.info(
@@ -144,319 +138,246 @@ def render_download_button(frame: pd.DataFrame, app_id: str) -> None:
     )
 
 
+def clear_selected_source() -> None:
+    st.session_state["app_id"] = ""
+    st.session_state["app_url"] = ""
+    st.session_state["source_mode"] = ""
+    st.session_state["pending_csv_reviews"] = []
+    st.session_state.pop("review_count_limit_v2", None)
+
+
 with st.sidebar:
     st.header("Review data storage")
-    st.caption("No paid review-data service is used.")
+    st.caption("Sentiment and keyword analysis run on this computer.")
     st.caption(f"Database: {db.get_backend_name()}")
-    if db.get_backend_name() == "Supabase Postgres":
-        st.caption("Reviews are saved in your Supabase project; analysis runs locally.")
-    else:
-        st.caption("Reviews and analysis are saved on this computer.")
 
 st.title("Review Intelligence")
-st.write(
-    "Collect Google Play reviews, authorized Apple App Store reviews, or import reviews "
-    "from Google Business Profile, Reddit, and other public sources. Compare stars with review-text "
-    "sentiment, and surface unusual patterns for a person to inspect. The analysis runs locally."
+st.write("Choose a channel, provide its listing URL or a CSV file, then fetch and analyze reviews.")
+
+if "review_ui_version" not in st.session_state:
+    st.session_state["review_ui_version"] = 2
+    st.session_state["app_id"] = ""
+    st.session_state["app_url"] = ""
+    st.session_state["source_mode"] = ""
+    st.session_state["pending_csv_reviews"] = []
+    st.session_state["active_channel"] = "Google Play"
+if "channel_choice_v2" not in st.session_state or st.session_state["channel_choice_v2"] not in CHANNEL_OPTIONS:
+    st.session_state["channel_choice_v2"] = "Google Play"
+if "source_url_input_v2" not in st.session_state:
+    st.session_state["source_url_input_v2"] = ""
+
+channel_label = st.selectbox(
+    "1. Choose a review channel",
+    options=list(CHANNEL_OPTIONS),
+    key="channel_choice_v2",
 )
-st.info(
-    "Google Play reviews are separated by storefront and language. Select English feeds for India, "
-    "the United States, and the United Kingdom to broaden English coverage. Hinglish is handled "
-    "by the local sentiment model, not collected as a separate Play Store feed."
-)
-if "app_id" not in st.session_state:
-    st.session_state.app_id = ""
-if "app_url" not in st.session_state:
-    st.session_state.app_url = ""
-if "source_platform" not in st.session_state:
-    st.session_state.source_platform = "google_play"
-if st.session_state.source_platform not in PLATFORM_DEVICES:
-    st.session_state.source_platform = "google_play"
-    st.session_state.app_id = ""
-    st.session_state.app_url = ""
-if "source_choice" not in st.session_state:
-    st.session_state.source_choice = next(
-        label for label, value in PLATFORM_OPTIONS.items() if value == st.session_state.source_platform
+channel = CHANNEL_OPTIONS[channel_label]
+if channel_label != st.session_state.get("active_channel"):
+    st.session_state["active_channel"] = channel_label
+    clear_selected_source()
+    st.session_state["source_url_input_v2"] = ""
+    st.session_state.pop("source_csv_upload_v2", None)
+    st.session_state.pop("review_count_limit_v2", None)
+
+is_play_store = channel == "google_play"
+if is_play_store:
+    st.caption(
+        "Google Play collection is automatic: English reviews from India, the US, and UK, plus Hindi reviews from India. "
+        "Hinglish has no separate feed; mixed-script and known Romanized Hindi wording is grouped as Hinglish in the dashboard."
     )
-
-source_choice = st.selectbox("Review source", options=list(PLATFORM_OPTIONS), key="source_choice")
-source_platform = PLATFORM_OPTIONS[source_choice]
-if source_platform != st.session_state.source_platform:
-    st.session_state.source_platform = source_platform
-    st.session_state.app_id = ""
-    st.session_state.app_url = ""
-
-if source_platform == "google_play":
     st.warning(
-        "Free collection uses an unofficial community scraper. It depends on an "
-        "undocumented Google Play endpoint. Google's robots file disallows the endpoint "
-        "path, so automated collection may conflict with Google's instructions and may "
-        "stop working or be blocked."
-    )
-elif source_platform == "google_business_csv":
-    st.info(
-        "This app cannot fetch reviews from a public Google Business Profile URL. Google prohibits "
-        "scraping Maps content. The official Business Profile API is only for listings you own or "
-        "manage, requires Google's project approval, and limits review content to temporary storage "
-        "for up to 30 days without manipulation or aggregation. That conflicts with this app's saved "
-        "history and sentiment dashboard. See Google's [API policies](https://developers.google.com/my-business/content/policies), "
-        "[access requirements](https://developers.google.com/my-business/content/prereqs), and "
-        "[Maps no-scraping terms](https://cloud.google.com/maps-platform/terms). Only import data "
-        "you are permitted to use; a CSV does not override platform rules."
-    )
-elif source_platform == "apple_app_store":
-    st.info(
-        "The App Store Connect API can read reviews only for apps available to your account. "
-        "API access may require a paid Apple Developer Program membership; the app itself adds no fee."
-    )
-elif source_platform == "apple_csv":
-    st.info("For public App Store listings outside your account, add the listing URL and import a CSV file.")
-elif source_platform == "reddit_csv":
-    st.info(
-        "This app cannot scrape Reddit pages. Reddit's [User Agreement](https://redditinc.com/policies/user-agreement) "
-        "prohibits scraping without prior written consent. External API access requires approval, and the "
-        "[Data API Terms](https://redditinc.com/policies/data-api-terms) limit how Reddit content may be "
-        "used; sentiment analysis and saved history need explicit authorization for this use case. Reddit "
-        "also says remaining public API access will end in March 2027 ([developer update](https://developers.reddit.com/app-registration)). "
-        "If you obtain written approval covering collection, sentiment analysis, and retention, this app "
-        "can be updated to use that approved route. Until then, import only data you are permitted to use; "
-        "a CSV does not override Reddit's terms."
+        "Google Play collection uses an unofficial community scraper and an undocumented endpoint. "
+        "It may be blocked or stop working, and collection may conflict with Google's instructions."
     )
 else:
-    st.info("For sources without an authorized free collector, add the source URL and import a review CSV.")
+    st.info(
+        f"{channel_label} is a placeholder for now. URL fetching, CSV import, and analysis for this channel "
+        "are not enabled yet."
+    )
 
-play_feed_labels: list[str] = []
-apple_territory = "IND"
-use_target = False
-canonical_url = ""
-parsed_target_id: str | None = None
-error = ""
-
-if source_platform == "google_play":
-    with st.form("target-google-play"):
-        target_url = st.text_input(
-            "Google Play app URL or package ID",
-            value=(st.session_state.app_url if source_platform == st.session_state.source_platform else ""),
+with st.form("source-selection-v2"):
+    url_col, csv_col = st.columns([3, 2])
+    with url_col:
+        source_url = st.text_input(
+            "2. Listing URL",
+            key="source_url_input_v2",
             placeholder="https://play.google.com/store/apps/details?id=com.example.app",
+            disabled=not is_play_store,
         )
-        play_feed_labels = st.multiselect(
-            "Review feeds to collect",
-            options=list(PLAY_STORE_FEEDS),
-            default=list(PLAY_STORE_FEEDS),
-            help="Each choice combines a storefront and language. All English feeds and Hindi (India) are selected by default.",
-            key="play-feed-selection-v2",
+    with csv_col:
+        source_csv = st.file_uploader(
+            "Or upload a CSV",
+            type=["csv"],
+            key="source_csv_upload_v2",
+            disabled=not is_play_store,
+            help="Use either a Play Store URL or a CSV file for each collection.",
         )
-        use_target = st.form_submit_button("Use this app")
-    if use_target:
-        parsed_target_id, error = parse_play_store_app_id(target_url)
-        canonical_url = target_url.strip()
-elif source_platform in {"apple_app_store", "apple_csv"}:
-    with st.form("target-app-store"):
-        target_url = st.text_input(
-            "Apple App Store URL or numeric app ID",
-            value=(st.session_state.app_url if st.session_state.source_platform == source_platform else ""),
-            placeholder="https://apps.apple.com/in/app/example/id123456789",
-        )
-        territory_label = st.selectbox("App Store territory", options=list(APPLE_TERRITORIES), index=0)
-        use_target = st.form_submit_button("Use this app")
-    apple_territory = APPLE_TERRITORIES[territory_label]
-    if use_target:
-        parsed_target_id, canonical_url, error = parse_app_store_url(target_url)
-elif source_platform == "reddit_csv":
-    with st.form("target-reddit"):
-        target_url = st.text_input(
-            "Reddit post or subreddit URL",
-            value=(st.session_state.app_url if st.session_state.source_platform == source_platform else ""),
-            placeholder="https://www.reddit.com/r/example/",
-        )
-        use_target = st.form_submit_button("Use this Reddit source")
-    if use_target:
-        parsed_target_id, canonical_url, error = parse_reddit_url(target_url)
-else:
-    with st.form("target-csv-source"):
-        target_url = st.text_input(
-            "Source listing URL",
-            value=(st.session_state.app_url if st.session_state.source_platform == source_platform else ""),
-            placeholder="Paste the Google Business Profile, app listing, or other source URL",
-        )
-        use_target = st.form_submit_button("Use this source")
-    if use_target:
-        parsed_target_id, canonical_url, error = parse_csv_source_url(target_url)
+    use_source = st.form_submit_button("Use source", disabled=not is_play_store)
 
-if use_target:
-    if error:
-        st.session_state.app_id = ""
-        st.session_state.app_url = ""
-        st.error(error)
+if use_source:
+    if source_url.strip() and source_csv is not None:
+        clear_selected_source()
+        st.error("Use either a listing URL or a CSV file at a time. Remove one, then click Use source again.")
+    elif source_url.strip():
+        parsed_id, parse_error = parse_play_store_app_id(source_url)
+        if parse_error:
+            clear_selected_source()
+            st.error(parse_error)
+        else:
+            st.session_state["app_id"] = parsed_id
+            st.session_state["app_url"] = source_url.strip()
+            st.session_state["source_mode"] = "url"
+            st.session_state["pending_csv_reviews"] = []
+            st.session_state.pop("review_count_limit_v2", None)
+            st.success("Play Store listing selected.")
+    elif source_csv is not None:
+        try:
+            csv_rows = pd.read_csv(BytesIO(source_csv.getvalue())).to_dict(orient="records")
+            imported_reviews = normalize_reviews(
+                csv_rows,
+                fallback_language="auto",
+                allow_no_rating=True,
+            )
+            if not imported_reviews:
+                clear_selected_source()
+                st.error("This CSV has no usable review text. Check for a review_text or content column.")
+            else:
+                csv_id = hashlib.sha256(source_csv.getvalue()).hexdigest()[:20]
+                st.session_state["app_id"] = f"csv-{csv_id}"
+                st.session_state["app_url"] = f"CSV import: {source_csv.name}"
+                st.session_state["source_mode"] = "csv"
+                st.session_state["pending_csv_reviews"] = imported_reviews
+                st.session_state.pop("review_count_limit_v2", None)
+                st.success(f"CSV ready: {len(imported_reviews):,} written reviews found.")
+        except Exception as exc:
+            clear_selected_source()
+            st.error(f"Couldn't read this CSV file: {exc}")
     else:
-        st.session_state.app_id = parsed_target_id or ""
-        st.session_state.app_url = canonical_url
-        st.session_state.source_platform = source_platform
-        st.success("Source selected. You can now collect or import its reviews.")
+        clear_selected_source()
+        st.error("Paste a Play Store URL or upload a CSV, then click Use source.")
 
-app_id = st.session_state.app_id
-source_platform = st.session_state.source_platform
-source_device = PLATFORM_DEVICES[source_platform]
-if source_platform in {"apple_app_store", "apple_csv"}:
-    apple_territory = APPLE_TERRITORIES[territory_label] if "territory_label" in locals() else "IND"
-    source_specs = [(apple_territory.lower() or "all", apple_territory.lower() or "all")]
-elif source_platform == "google_play":
-    source_specs = [PLAY_STORE_FEEDS[label] for label in play_feed_labels]
-else:
-    source_specs = [(COUNTRY_CODE, "auto")]
+app_id = st.session_state.get("app_id", "")
+source_mode = st.session_state.get("source_mode", "")
+all_reviews: list[dict] = []
 
-if app_id:
-    for country, code in source_specs:
+if app_id and is_play_store and source_mode in {"url", "csv"}:
+    if source_mode == "url":
+        source_specs = list(PLAY_STORE_FEEDS.values())
+    else:
+        source_specs = [("in", "auto")]
+
+    for country, language in source_specs:
         db.upsert_source(
             app_id=app_id,
-            app_url=st.session_state.app_url,
+            app_url=st.session_state["app_url"],
             country=country,
-            language=code,
-            device=source_device,
+            language=language,
+            device="android",
         )
 
-    st.subheader("1. Collect recent reviews")
     sources = db.get_sources(app_id)
     selected_sources = [
         source
         for source in sources
         if (source["country"], source["language"]) in source_specs
-        and source["device"] == source_device
+        and source["device"] == "android"
     ]
-    last_fetch_result = st.session_state.pop("last_fetch_result", None)
-    if (
-        last_fetch_result
-        and last_fetch_result.get("app_id") == app_id
-        and last_fetch_result.get("platform") == source_platform
-    ):
-        outcomes = last_fetch_result.get("outcomes", [])
-        completed = [item for item in outcomes if item["status"] != "failed"]
-        failures = [item for item in outcomes if item["status"] == "failed"]
-        received = sum(item["count"] for item in completed)
-        st.markdown("**Results by feed**")
-        for item in outcomes:
-            if item["status"] == "failed":
-                st.error(f"{item['feed']}: {item['detail']}")
-            else:
-                st.caption(f"{item['feed']}: {item['count']} written reviews returned")
-        if completed and received == 0 and not failures:
-            source_name = "Google Play" if source_platform == "google_play" else "App Store Connect"
-            st.warning(
-                f"The requests completed, but {source_name} returned no written reviews from these feeds. "
-                "The listing may have ratings or downloads without public written reviews, or the scraper "
-                "may not be exposing them. Only written review text can be analyzed."
-            )
-        elif received:
-            if source_platform == "google_play":
-                st.success(
-                    f"Collection finished: {received} review results received across the selected feeds. "
-                    "If the same review appeared in multiple feeds, it is saved and analyzed once."
-                )
-            else:
-                st.success(f"Collection finished: {received} written reviews received.")
-        if failures:
-            st.warning("Some feeds could not be fetched. Their errors are shown above.")
 
-    if source_platform == "google_play":
-        st.caption(
-            "Each selected storefront-language feed asks for the newest reviews, up to your limit, and saves any "
-            "new or changed entries. If Google returns the same review ID from more than one feed, the app stores, "
-            "analyzes, and displays it once while retaining all feed labels. The scraper does not provide a dependable "
-            "date-range search; old reviews may be missed when the requested limit is too small."
-        )
-    elif source_platform == "apple_app_store":
-        st.caption(
-            "The official App Store Connect API returns reviews for apps available to your account. "
-            "Apple limits each page to 200 reviews; this app requests up to 500 newest reviews."
-        )
-        saved_apple_settings = app_store.load_settings()
-        with st.expander("Set up your App Store Connect API key", expanded=not bool(saved_apple_settings)):
+    last_result = st.session_state.pop("last_fetch_result_v2", None)
+    if last_result and last_result.get("app_id") == app_id:
+        outcomes = last_result.get("outcomes", [])
+        received = sum(item["count"] for item in outcomes if item["status"] != "failed")
+        if received:
+            st.success(
+                f"Fetch finished: {received:,} feed results returned. Duplicate reviews are saved once; "
+                "the dashboard count below is unique."
+            )
+        elif outcomes and all(item["status"] != "failed" for item in outcomes):
+            st.info("The fetch completed, but no written reviews were returned.")
+        with st.expander("Per-region fetch details", expanded=False):
             st.caption(
-                "The key is saved only in this project's local `data/secrets` folder so you can refresh later. "
-                "Anyone with access to this Windows account can read it; revoke it in App Store Connect if needed."
+                "These rows describe the separate Play Store region requests. The dashboard combines all English regions into one English review count."
             )
-            issuer_id = st.text_input(
-                "Issuer ID",
-                value=saved_apple_settings.get("issuer_id", ""),
-                key="apple-issuer-id",
-            )
-            key_id = st.text_input(
-                "Key ID",
-                value=saved_apple_settings.get("key_id", ""),
-                key="apple-key-id",
-            )
-            private_key_file = st.file_uploader(
-                "App Store Connect private key (.p8)",
-                type=["p8"],
-                key="apple-private-key-upload",
-            )
-            save_key_col, remove_key_col = st.columns(2)
-            with save_key_col:
-                if st.button("Save API key on this computer"):
-                    try:
-                        app_store.save_settings(
-                            issuer_id,
-                            key_id,
-                            private_key_file.getvalue() if private_key_file else None,
-                        )
-                        st.success("App Store Connect credentials saved locally.")
-                    except AppStoreCollectionError as exc:
-                        st.error(str(exc))
-            with remove_key_col:
-                if st.button("Remove saved API key", disabled=not bool(saved_apple_settings)):
-                    try:
-                        app_store.delete_settings()
-                        st.success("Saved App Store Connect credentials removed.")
-                    except AppStoreCollectionError as exc:
-                        st.error(str(exc))
-    else:
-        st.info("This source uses CSV import. Add a review file below; the app will not scrape the source website.")
+            for item in outcomes:
+                if item["status"] == "failed":
+                    st.error(f"{item['feed']}: {item['detail']}")
+                else:
+                    st.caption(f"{item['feed']}: {item['count']:,} written review results")
+        if last_result.get("metadata_error"):
+            st.warning(f"Store-wide rating and install details were not refreshed: {last_result['metadata_error']}")
+        if last_result.get("analysis_error"):
+            st.error(f"Reviews were saved, but local sentiment analysis could not finish: {last_result['analysis_error']}")
 
-    if source_platform in {"google_play", "apple_app_store"}:
-        max_reviews = st.number_input(
-            "Maximum reviews per selected feed"
-            if source_platform == "google_play"
-            else "Maximum reviews to collect",
-            min_value=1,
-            max_value=500,
-            value=200,
-            step=50,
-            help=(
-                "This limit applies separately to each selected Google Play feed; the scraper fetches pages of up to 200."
-                if source_platform == "google_play"
-                else "Apple App Store Connect supports pages of up to 200."
-            ),
+    if source_mode == "url":
+        slider_max = 500
+        slider_default = 200
+        slider_label = "3. Number of newest reviews per automatic feed"
+        slider_help = (
+            "The free collector can request up to 500 newest reviews per feed. All means up to 500 from each "
+            "of the four automatic feeds; overlapping reviews are deduplicated. This is not a guarantee of full history."
         )
-        if source_platform == "google_play" and not selected_sources:
-            st.caption("Select at least one review feed above.")
-        if st.button(
-            "Fetch recent reviews",
-            disabled=not selected_sources,
-            type="primary",
-        ):
-            outcomes = []
-            for source in selected_sources:
-                feed_name = (
-                    play_feed_label(source["country"], source["language"])
-                    if source_platform == "google_play"
-                    else "Apple App Store"
-                )
-                started_at = db.utc_now()
+    else:
+        slider_max = len(st.session_state.get("pending_csv_reviews", []))
+        slider_default = slider_max
+        slider_label = "3. Number of reviews to import from this CSV"
+        slider_help = "Reviews are imported newest first when the CSV includes dates. All selects every usable row."
+
+    st.subheader("3. Choose review count")
+    if slider_max > 0:
+        review_limit = st.slider(
+            slider_label,
+            min_value=0,
+            max_value=slider_max,
+            value=min(slider_default, slider_max),
+            step=1,
+            help=slider_help,
+            key="review_count_limit_v2",
+        )
+        if review_limit == slider_max:
+            selected_count_label = (
+                "all available reviews (up to 500 per feed)"
+                if source_mode == "url"
+                else "all usable reviews in the uploaded CSV"
+            )
+        else:
+            selected_count_label = (
+                f"{review_limit:,} reviews per feed"
+                if source_mode == "url"
+                else f"{review_limit:,} reviews"
+            )
+        st.caption(f"Selected: {selected_count_label}.")
+    else:
+        review_limit = 0
+        st.info("There are no usable CSV reviews to import.")
+
+    st.subheader("4. Fetch and analyze")
+    fetch_label = "Fetch reviews and analyze" if source_mode == "url" else "Import reviews and analyze"
+    if st.button(
+        fetch_label,
+        type="primary",
+        disabled=review_limit == 0 or not selected_sources,
+        key="fetch_reviews_v2",
+    ):
+        outcomes: list[dict[str, str | int]] = []
+        metadata_error = ""
+        if source_mode == "url":
+            with st.spinner("Fetching Play Store listing details and newest reviews…"):
                 try:
-                    with st.spinner(f"Collecting {feed_name} reviews…"):
-                        if source_platform == "google_play":
-                            reviews = fetch_play_store_reviews(
-                                app_id=app_id,
-                                country=source["country"],
-                                language=source["language"],
-                                limit=int(max_reviews),
-                            )
-                        else:
-                            reviews = fetch_app_store_reviews(
-                                app_id=app_id,
-                                territory=apple_territory or None,
-                                limit=int(max_reviews),
-                            )
+                    metrics = fetch_play_store_metrics(app_id, country="in", language="en")
+                    db.save_play_store_metrics(app_id, metrics)
+                except PlayStoreCollectionError as exc:
+                    metadata_error = str(exc)
+
+                for source in selected_sources:
+                    feed_name = play_feed_label(source["country"], source["language"])
+                    started_at = db.utc_now()
+                    try:
+                        reviews = fetch_play_store_reviews(
+                            app_id=app_id,
+                            country=source["country"],
+                            language=source["language"],
+                            limit=int(review_limit),
+                        )
                         db.upsert_reviews(source["source_key"], reviews)
                         db.mark_source_synced(source["source_key"])
                         db.record_refresh(
@@ -466,130 +387,47 @@ if app_id:
                             None,
                             "success" if reviews else "empty",
                         )
-                    outcomes.append(
-                        {"feed": feed_name, "count": len(reviews), "status": "success", "detail": ""}
-                    )
-                except (PlayStoreCollectionError, AppStoreCollectionError) as exc:
-                    db.record_refresh(
-                        source["source_key"], started_at, 0, None, "failed", str(exc)
-                    )
-                    outcomes.append(
-                        {"feed": feed_name, "count": 0, "status": "failed", "detail": str(exc)}
-                    )
-            if outcomes:
-                st.session_state["last_fetch_result"] = {
-                    "app_id": app_id,
-                    "platform": source_platform,
-                    "outcomes": outcomes,
-                }
-                st.rerun()
-else:
-    st.caption("Select a listing or add a source URL above to begin.")
-
-if app_id:
-    with st.expander("Import reviews from a CSV file"):
-        st.caption(
-            "The file needs review text (`content` or `review_text`). Star ratings (`score` or `rating`) "
-            "are optional for Reddit and other sources without stars. Review ID and date columns "
-            "are recommended for reliable refreshes."
-        )
-        csv_file = st.file_uploader(
-            "Choose a reviews CSV", type=["csv"], key=f"review-csv-{source_platform}"
-        )
-        template = pd.DataFrame(
-            columns=["review_id", "review_date", "rating", "review_text", "language"]
-        ).to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            "Download a blank CSV template",
-            data=template,
-            file_name="review-import-template.csv",
-            mime="text/csv",
-            key=f"review-template-{source_platform}",
-        )
-        csv_country = COUNTRY_CODE
-        if source_platform == "google_play":
-            csv_feed_label = st.selectbox(
-                "Google Play feed for this file",
-                options=list(PLAY_STORE_FEEDS),
-                key="csv-play-feed-v2",
-            )
-            csv_country, csv_language = PLAY_STORE_FEEDS[csv_feed_label]
+                        outcomes.append(
+                            {"feed": feed_name, "count": len(reviews), "status": "success", "detail": ""}
+                        )
+                    except PlayStoreCollectionError as exc:
+                        db.record_refresh(source["source_key"], started_at, 0, None, "failed", str(exc))
+                        outcomes.append(
+                            {"feed": feed_name, "count": 0, "status": "failed", "detail": str(exc)}
+                        )
         else:
-            if source_platform in {"apple_app_store", "apple_csv"}:
-                csv_language_options = [apple_territory.lower() or "all", "auto"]
-            else:
-                csv_language_options = ["auto", "en", "hi"]
-            csv_language_names = {
-                **{value: label for label, value in LANGUAGE_OPTIONS.items()},
-                "auto": "Auto / unknown",
-                "ind": "India territory",
-                "usa": "United States territory",
-                "all": "All territories",
-            }
-            csv_language = st.selectbox(
-                "Language feed for this file",
-                options=csv_language_options,
-                format_func=lambda code: csv_language_names.get(code, code),
-                key=f"csv-language-{source_platform}",
+            pending_reviews = st.session_state.get("pending_csv_reviews", [])
+            review_frame = pd.DataFrame(pending_reviews)
+            if not review_frame.empty and "review_date" in review_frame:
+                review_frame["_sort_date"] = pd.to_datetime(review_frame["review_date"], errors="coerce", utc=True)
+                review_frame = review_frame.sort_values("_sort_date", ascending=False, na_position="last")
+            chosen_reviews = review_frame.drop(columns=["_sort_date"], errors="ignore").head(int(review_limit))
+            source = selected_sources[0]
+            started_at = db.utc_now()
+            imported_reviews = chosen_reviews.to_dict(orient="records")
+            db.upsert_reviews(source["source_key"], imported_reviews)
+            db.mark_source_synced(source["source_key"])
+            db.record_refresh(
+                source["source_key"],
+                started_at,
+                len(imported_reviews),
+                None,
+                "success" if imported_reviews else "empty",
             )
-            if source_platform in {"apple_app_store", "apple_csv"}:
-                csv_country = apple_territory.lower() or COUNTRY_CODE
+            outcomes.append(
+                {"feed": "Uploaded CSV", "count": len(imported_reviews), "status": "success", "detail": ""}
+            )
 
-        if st.button("Import CSV", disabled=csv_file is None):
+        analysis_error = ""
+        unanalyzed_rows = [
+            row for row in db.get_reviews(app_id)
+            if row.get("review_text") and not row.get("sentiment")
+        ]
+        if unanalyzed_rows:
             try:
-                csv_rows = pd.read_csv(csv_file).to_dict(orient="records")
-                imported_reviews = normalize_reviews(
-                    csv_rows,
-                    fallback_language=csv_language,
-                    allow_no_rating=source_platform in {"reddit_csv", "other_csv"},
-                    rating_aliases=("rating", "stars")
-                    if source_platform == "reddit_csv"
-                    else ("score", "rating", "stars"),
-                )
-                if not imported_reviews:
-                    st.error(
-                        "I couldn't find usable reviews. Check that the CSV has a review-text column "
-                        "and, for sources with stars, a rating column."
-                    )
-                else:
-                    source_key = db.upsert_source(
-                        app_id=app_id,
-                        app_url=st.session_state.app_url,
-                        country=csv_country,
-                        language=csv_language,
-                        device=source_device,
-                    )
-                    db.upsert_reviews(source_key, imported_reviews)
-                    st.success(f"Imported {len(imported_reviews)} review rows.")
-                    st.rerun()
-            except Exception as exc:
-                st.error(f"Couldn't read that CSV file: {exc}")
-
-    all_reviews = db.get_reviews(app_id)
-    st.divider()
-    st.subheader("2. Review intelligence")
-    if not all_reviews:
-        st.info("No reviews are saved for this listing yet. Fetch reviews or import a CSV file.")
-    else:
-        unanalyzed = [row for row in all_reviews if not row.get("sentiment")]
-        button_col, note_col = st.columns([1, 3])
-        with button_col:
-            analyze = st.button(
-                f"Analyze {len(unanalyzed)} unanalyzed reviews",
-                disabled=not unanalyzed,
-            )
-        with note_col:
-            st.caption(
-                "The first analysis downloads the local model. Review text is classified "
-                "on this computer; the model is a candidate, not a ground-truth detector."
-            )
-        if analyze:
-            try:
-                with st.spinner(
-                    f"Analyzing {len(unanalyzed)} reviews locally. The first run may take longer…"
-                ):
-                    output = classify_texts([row["review_text"] for row in unanalyzed])
-                    for row, result in zip(unanalyzed, output):
+                with st.spinner(f"Analyzing {len(unanalyzed_rows):,} saved reviews locally…"):
+                    analysis = classify_texts([row["review_text"] for row in unanalyzed_rows])
+                    for row, result in zip(unanalyzed_rows, analysis):
                         db.save_sentiment(
                             row["source_key"],
                             row["review_id"],
@@ -597,319 +435,460 @@ if app_id:
                             result["score"],
                             MODEL_NAME,
                         )
-                st.success(f"Analyzed {len(output)} reviews locally.")
-                st.rerun()
             except SentimentModelError as exc:
-                st.error(str(exc))
+                analysis_error = str(exc)
+
+        if analysis_error:
+            st.session_state["analysis_error_for_app"] = app_id
+        else:
+            st.session_state.pop("analysis_error_for_app", None)
+
+        st.session_state["last_fetch_result_v2"] = {
+            "app_id": app_id,
+            "outcomes": outcomes,
+            "metadata_error": metadata_error,
+            "analysis_error": analysis_error,
+        }
+        st.rerun()
+
+    if source_mode == "url":
+        st.caption(
+            "Reviews are fetched newest first from the India-English, US-English, UK-English, and India-Hindi feeds. "
+            "Hinglish may appear within those feeds; the local sentiment model supports Hinglish wording."
+        )
+    else:
+        st.caption("The uploaded file is stored with this listing in the selected database. Its review text is analyzed locally.")
+
+    all_reviews = [
+        row for row in db.get_reviews(app_id)
+        if row.get("device") == "android"
+    ]
+if app_id and is_play_store and source_mode in {"url", "csv"}:
+    st.divider()
+    st.subheader("5. Review intelligence")
+    frame = pd.DataFrame(all_reviews)
+    if frame.empty:
+        st.info("No written reviews have been saved for this source yet.")
+        store_metrics = db.get_play_store_metrics(app_id)
+        metric_cols = st.columns(4)
+        metric_cols[0].metric(
+            "Play Store installs",
+            (store_metrics or {}).get("installs_display") or "—",
+        )
+        average_rating = (store_metrics or {}).get("average_rating")
+        metric_cols[1].metric(
+            "Average store rating",
+            f"{average_rating:.2f} / 5" if average_rating is not None else "—",
+        )
+        rating_count = (store_metrics or {}).get("rating_count")
+        metric_cols[2].metric(
+            "All star ratings",
+            f"{rating_count:,}" if rating_count is not None else "—",
+        )
+        metric_cols[3].metric("Collected written reviews", "0")
+        language_cols = st.columns(3)
+        for column, language in zip(language_cols, LANGUAGE_LABELS):
+            column.metric(f"{language} written reviews", "0")
+        if store_metrics:
+            st.caption(
+                f"Store-wide figures from the India-English listing, last refreshed {store_metrics['checked_at']}. "
+                "Ratings include people who left a star rating without writing a review. "
+                "Installs are shown using Google's public range."
+            )
+        else:
+            st.caption("Store-wide figures appear after fetching a Play Store URL.")
+        histogram = (store_metrics or {}).get("histogram") or []
+        if len(histogram) == 5 and sum(histogram) > 0:
+            ratings_chart = pd.DataFrame(
+                {"Stars": ["1", "2", "3", "4", "5"], "Ratings": histogram}
+            )
+            st.plotly_chart(
+                px.bar(
+                    ratings_chart,
+                    x="Stars",
+                    y="Ratings",
+                    title="All Play Store ratings (India listing)",
+                    color_discrete_sequence=["#e6a23c"],
+                ),
+                use_container_width=True,
+            )
+    else:
+        frame["rating"] = pd.to_numeric(frame["rating"], errors="coerce")
+        frame["review_date_parsed"] = pd.to_datetime(
+            frame["review_date"], errors="coerce", utc=True
+        )
+
+        unanalyzed_rows = [
+            row for row in all_reviews
+            if row.get("review_text") and not row.get("sentiment")
+        ]
+        if unanalyzed_rows:
+            if st.session_state.get("analysis_error_for_app") == app_id:
+                st.error("Some reviews still need sentiment analysis.")
+                if st.button("Retry local sentiment analysis", key="retry_analysis_v2"):
+                    st.session_state.pop("analysis_error_for_app", None)
+                    st.rerun()
+            else:
+                try:
+                    with st.spinner(f"Analyzing {len(unanalyzed_rows):,} saved reviews locally…"):
+                        output = classify_texts([row["review_text"] for row in unanalyzed_rows])
+                        for row, result in zip(unanalyzed_rows, output):
+                            db.save_sentiment(
+                                row["source_key"],
+                                row["review_id"],
+                                result["sentiment"],
+                                result["score"],
+                                MODEL_NAME,
+                            )
+                    st.rerun()
+                except SentimentModelError as exc:
+                    st.session_state["analysis_error_for_app"] = app_id
+                    st.error(str(exc))
 
         frame = pd.DataFrame(db.get_reviews(app_id))
-        if not frame.empty:
-            frame["rating"] = pd.to_numeric(frame["rating"], errors="coerce")
-            frame["review_date_parsed"] = pd.to_datetime(
-                frame["review_date"], errors="coerce", utc=True
-            )
-            if source_platform == "google_play":
-                play_frame = frame[frame["device"] == "android"]
-                if not play_frame.empty:
-                    feed_counts: dict[tuple[str, str], int] = {}
-                    for review in play_frame.to_dict(orient="records"):
-                        for feed in review_feed_pairs(review):
-                            feed_counts[feed] = feed_counts.get(feed, 0) + 1
-                    feed_summary = ", ".join(
-                        f"{play_feed_label(country, language)}: {count}"
-                        for (country, language), count in sorted(feed_counts.items())
-                    )
-                    saved_feeds = set(feed_counts)
-                    missing_english_feeds = [
-                        label
-                        for label, feed in PLAY_STORE_FEEDS.items()
-                        if feed[1] == "en" and feed not in saved_feeds
-                    ]
-                    coverage_hint = (
-                        "No saved reviews yet from: "
-                        f"{', '.join(missing_english_feeds)}. Select these feeds above and fetch them."
-                        if missing_english_feeds
-                        else "This is still a sample of written reviews, not every review or rating on the Play Store."
-                    )
-                    st.warning(
-                        f"Google Play sample: {len(play_frame)} unique saved written reviews ({feed_summary}). "
-                        "Feed counts can overlap because a review may appear in several feeds. "
-                        f"The analysis below describes only this sample. {coverage_hint}"
-                    )
-            sentiment_values = frame["sentiment"].dropna()
-            analyzed_count = int(len(sentiment_values))
-            total_count = int(len(frame))
-            avg_rating = frame["rating"].mean()
-            has_ratings = bool(frame["rating"].notna().any())
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Collected written reviews", f"{total_count:,}")
-            if has_ratings:
-                m2.metric("Avg. stars in sample", f"{avg_rating:.2f}" if pd.notna(avg_rating) else "—")
-                m3.metric("Five-star in sample", int((frame["rating"] == 5).sum()))
-                m4.metric("One-star in sample", int((frame["rating"] == 1).sum()))
-                st.caption(
-                    "Star distributions include written reviews that have a rating; they may not represent all submissions."
-                )
-            else:
-                m2.metric("Analyzed reviews", f"{analyzed_count:,}")
-                m3.metric("Positive text", int((frame["sentiment"] == "positive").sum()))
-                m4.metric("Negative text", int((frame["sentiment"] == "negative").sum()))
-                st.caption("This source has no star ratings; the dashboard shows text sentiment only.")
-
-            if has_ratings:
-                chart_col1, chart_col2 = st.columns(2)
-                rating_container = chart_col1
-                sentiment_container = chart_col2
-            else:
-                sentiment_container = st.container()
-            if has_ratings:
-                with rating_container:
-                    rating_counts = (
-                        frame["rating"].dropna().value_counts().reindex([1, 2, 3, 4, 5], fill_value=0)
-                    )
-                    rating_chart = pd.DataFrame(
-                        {"Stars": rating_counts.index.astype(str), "Reviews": rating_counts.values}
-                    )
-                    st.plotly_chart(
-                        px.bar(rating_chart, x="Stars", y="Reviews", title="Stars in collected reviews"),
-                        use_container_width=True,
-                    )
-            with sentiment_container:
-                if analyzed_count:
-                    sentiment_chart = (
-                        frame["sentiment"]
-                        .dropna()
-                        .value_counts()
-                        .reindex(["positive", "neutral", "negative"], fill_value=0)
-                        .rename_axis("Sentiment")
-                        .reset_index(name="Reviews")
-                    )
-                    st.plotly_chart(
-                        px.bar(
-                            sentiment_chart,
-                            x="Sentiment",
-                            y="Reviews",
-                            color="Sentiment",
-                            title="Sentiment in review text",
-                            color_discrete_map={
-                                "positive": "#168a64",
-                                "neutral": "#748094",
-                                "negative": "#cf5360",
-                            },
-                        ),
-                        use_container_width=True,
-                    )
-                else:
-                    st.info("Run local sentiment analysis to show the text-sentiment chart.")
-
-            analyzed_frame = frame[frame["sentiment"].notna()].copy()
-            if not analyzed_frame.empty:
-                analyzed_frame["week"] = (
-                    analyzed_frame["review_date_parsed"]
-                    .dt.to_period("W")
-                    .dt.start_time
-                )
-                weekly = (
-                    analyzed_frame.dropna(subset=["week"])
-                    .groupby(["week", "sentiment"], as_index=False)
-                    .size()
-                    .rename(columns={"size": "Reviews"})
-                )
-                if not weekly.empty:
-                    st.plotly_chart(
-                        px.line(
-                            weekly,
-                            x="week",
-                            y="Reviews",
-                            color="sentiment",
-                            markers=True,
-                            title="Review-text sentiment over time",
-                            color_discrete_map={
-                                "positive": "#168a64",
-                                "neutral": "#748094",
-                                "negative": "#cf5360",
-                            },
-                        ),
-                        use_container_width=True,
-                    )
-
-            st.subheader("Key phrases and themes")
+        frame = frame[frame["device"] == "android"].copy()
+        frame["rating"] = pd.to_numeric(frame["rating"], errors="coerce")
+        frame["review_date_parsed"] = pd.to_datetime(
+            frame["review_date"], errors="coerce", utc=True
+        )
+        frame["review_language"] = frame.apply(
+            lambda row: detect_review_language(row.to_dict()), axis=1
+        )
+        store_metrics = db.get_play_store_metrics(app_id)
+        analyzed_count = int(frame["sentiment"].notna().sum())
+        written_count = int(len(frame))
+        metric_cols = st.columns(4)
+        metric_cols[0].metric(
+            "Play Store installs",
+            (store_metrics or {}).get("installs_display") or "—",
+        )
+        average_rating = (store_metrics or {}).get("average_rating")
+        metric_cols[1].metric(
+            "Average store rating",
+            f"{average_rating:.2f} / 5" if average_rating is not None else "—",
+        )
+        rating_count = (store_metrics or {}).get("rating_count")
+        metric_cols[2].metric(
+            "All star ratings",
+            f"{rating_count:,}" if rating_count is not None else "—",
+        )
+        metric_cols[3].metric("Collected written reviews", f"{written_count:,}")
+        language_cols = st.columns(3)
+        for column, language in zip(language_cols, LANGUAGE_LABELS):
+            language_count = int((frame["review_language"] == language).sum())
+            column.metric(f"{language} written reviews", f"{language_count:,}")
+        st.caption(
+            "English counts combine India, US, and UK feeds. Each saved review is counted once. Hindi and Hinglish labels are inferred from the review text."
+        )
+        if store_metrics:
             st.caption(
-                "A caregiving-focused starter phrase library checks saved reviews locally, separately "
-                "from the overall sentiment model. Counts are "
-                "distinct reviews, not repeated word occurrences; a review may appear under several "
-                "themes. Polarity and resolution are heuristic cues, so inspect the excerpts."
+                f"Store-wide figures from the India-English listing, last refreshed {store_metrics['checked_at']}. "
+                "The average, rating count, and star distribution include people who left a rating without writing a review. "
+                "Installs are shown using Google's public range."
             )
-            theme_summary, phrase_summary, theme_evidence = analyze_review_themes(
-                frame.to_dict(orient="records")
+        else:
+            st.caption(
+                "Store-wide install and rating figures appear after fetching a Play Store URL. "
+                "The written-review count is the unique number saved in this database."
             )
-            if not theme_summary:
-                st.info(
-                    "No starter-library phrases matched this sample. This does not mean there are no "
-                    "concerns; the phrase lists can be expanded in `review_intel/themes.py`."
+
+        chart_left, chart_right = st.columns(2)
+        histogram = (store_metrics or {}).get("histogram") or []
+        if len(histogram) == 5 and sum(histogram) > 0:
+            ratings_chart = pd.DataFrame(
+                {
+                    "Stars": ["1", "2", "3", "4", "5"],
+                    "Ratings": histogram,
+                }
+            )
+            with chart_left:
+                st.plotly_chart(
+                    px.bar(
+                        ratings_chart,
+                        x="Stars",
+                        y="Ratings",
+                        title="All Play Store ratings (India listing)",
+                        color_discrete_sequence=["#e6a23c"],
+                    ),
+                    use_container_width=True,
+                )
+        else:
+            with chart_left:
+                st.info("The Play Store star distribution is not available for this listing.")
+
+        if analyzed_count:
+            sentiment_chart = (
+                frame["sentiment"]
+                .dropna()
+                .value_counts()
+                .reindex(["positive", "neutral", "negative"], fill_value=0)
+                .rename_axis("Sentiment")
+                .reset_index(name="Reviews")
+            )
+            with chart_right:
+                st.plotly_chart(
+                    px.bar(
+                        sentiment_chart,
+                        x="Sentiment",
+                        y="Reviews",
+                        color="Sentiment",
+                        title="Sentiment in collected review text",
+                        color_discrete_map={
+                            "positive": "#168a64",
+                            "neutral": "#748094",
+                            "negative": "#cf5360",
+                        },
+                    ),
+                    use_container_width=True,
+                )
+        else:
+            with chart_right:
+                st.info("No review text has been analyzed yet.")
+
+        analyzed_frame = frame[frame["sentiment"].notna()].copy()
+        if not analyzed_frame.empty:
+            analyzed_frame["week"] = (
+                analyzed_frame["review_date_parsed"].dt.to_period("W").dt.start_time
+            )
+            weekly = (
+                analyzed_frame.dropna(subset=["week"])
+                .groupby(["week", "sentiment"], as_index=False)
+                .size()
+                .rename(columns={"size": "Reviews"})
+            )
+            if not weekly.empty:
+                st.plotly_chart(
+                    px.line(
+                        weekly,
+                        x="week",
+                        y="Reviews",
+                        color="sentiment",
+                        markers=True,
+                        title="Review-text sentiment over time",
+                        color_discrete_map={
+                            "positive": "#168a64",
+                            "neutral": "#748094",
+                            "negative": "#cf5360",
+                        },
+                    ),
+                    use_container_width=True,
+                )
+
+        st.subheader("Positive and negative keywords")
+        st.caption(
+            "The supplied keyword lists are matched against saved review text. Counts are distinct reviews containing each word or phrase, split into the three language groups above. Repeated mentions in one review count once."
+        )
+        keyword_rows = count_curated_keywords(frame.to_dict(orient="records"))
+        positive_frame = pd.DataFrame(
+            [row for row in keyword_rows if row["category"] == "positive"]
+        ).rename(
+            columns={
+                "keyword": "Keyword or phrase",
+                "reviews": "Reviews containing it",
+            }
+        )
+        negative_frame = pd.DataFrame(
+            [row for row in keyword_rows if row["category"] == "negative"]
+        ).rename(
+            columns={
+                "keyword": "Keyword or phrase",
+                "reviews": "Reviews containing it",
+            }
+        )
+        positive_frame = positive_frame.sort_values(
+            ["Reviews containing it", "Keyword or phrase"],
+            ascending=[False, True],
+        )
+        negative_frame = negative_frame.sort_values(
+            ["Reviews containing it", "Keyword or phrase"],
+            ascending=[False, True],
+        )
+        keyword_columns = [
+            "Keyword or phrase",
+            "Reviews containing it",
+            "English",
+            "Hindi",
+            "Hinglish",
+        ]
+        positive_tab, negative_tab = st.tabs(["Positive keywords", "Negative keywords"])
+        with positive_tab:
+            st.dataframe(
+                positive_frame[keyword_columns],
+                use_container_width=True,
+                hide_index=True,
+                height=420,
+            )
+        with negative_tab:
+            st.dataframe(
+                negative_frame[keyword_columns],
+                use_container_width=True,
+                hide_index=True,
+                height=420,
+            )
+
+        keyword_query = st.text_input(
+            "Search for a keyword or phrase to see matching reviews",
+            key="keyword_review_search_v1",
+            placeholder="For example: refund pending, excellent, or service nahi mili",
+        )
+        if keyword_query.strip():
+            matching_reviews = search_reviews_by_keyword(
+                frame.to_dict(orient="records"), keyword_query
+            )
+            st.caption(f"{len(matching_reviews):,} saved reviews contain “{keyword_query.strip()}”.")
+            if matching_reviews:
+                matching_frame = pd.DataFrame(matching_reviews)
+                st.dataframe(
+                    matching_frame[
+                        ["review_date", "review_language", "rating", "sentiment", "review_text"]
+                    ].rename(
+                        columns={
+                            "review_date": "Date",
+                            "review_language": "Language",
+                            "rating": "Stars",
+                            "sentiment": "Text sentiment",
+                            "review_text": "Review",
+                        }
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                    height=420,
                 )
             else:
-                summary_frame = pd.DataFrame(theme_summary).rename(
+                st.info("No saved reviews contain that word or phrase.")
+
+        st.subheader("Key phrases and themes")
+        st.caption(
+            "The caregiving-focused phrase library checks saved reviews separately from the general keyword list. "
+            "Counts are distinct reviews; one review can appear under more than one theme. Polarity and resolution are heuristic cues."
+        )
+        theme_summary, phrase_summary, theme_evidence = analyze_review_themes(
+            frame.to_dict(orient="records")
+        )
+        if not theme_summary:
+            st.info(
+                "No caregiving starter-library phrases matched this sample. This does not mean there are no concerns; "
+                "the phrase lists can be expanded in review_intel/themes.py."
+            )
+        else:
+            summary_frame = pd.DataFrame(theme_summary).rename(
+                columns={
+                    "theme": "Theme",
+                    "severity": "Attention level",
+                    "negative_reviews": "Negative reviews",
+                    "positive_reviews": "Positive reviews",
+                    "mixed_reviews": "Mixed reviews",
+                    "unclear_reviews": "Unclear mentions",
+                    "reviews_with_theme": "Reviews mentioning theme",
+                    "sample_share_pct": "Share of sample (%)",
+                }
+            )
+            st.dataframe(summary_frame, use_container_width=True, hide_index=True)
+
+            with st.expander("Important phrases", expanded=False):
+                phrase_frame = pd.DataFrame(phrase_summary).rename(
                     columns={
                         "theme": "Theme",
-                        "severity": "Attention level",
+                        "phrase": "Matched phrase",
                         "negative_reviews": "Negative reviews",
                         "positive_reviews": "Positive reviews",
                         "mixed_reviews": "Mixed reviews",
                         "unclear_reviews": "Unclear mentions",
-                        "reviews_with_theme": "Reviews mentioning theme",
-                        "sample_share_pct": "Share of sample (%)",
+                        "reviews": "Reviews mentioning phrase",
                     }
                 )
-                st.dataframe(summary_frame, use_container_width=True, hide_index=True)
+                st.dataframe(phrase_frame, use_container_width=True, hide_index=True)
 
-                with st.expander("Important phrases", expanded=False):
-                    phrase_frame = pd.DataFrame(phrase_summary).rename(
-                        columns={
-                            "theme": "Theme",
-                            "phrase": "Matched phrase",
-                            "negative_reviews": "Negative reviews",
-                            "positive_reviews": "Positive reviews",
-                            "mixed_reviews": "Mixed reviews",
-                            "unclear_reviews": "Unclear mentions",
-                            "reviews": "Reviews mentioning phrase",
-                        }
-                    )
-                    st.dataframe(phrase_frame, use_container_width=True, hide_index=True)
-
-                with st.expander("Review excerpts and context", expanded=False):
-                    polarity_labels = {
-                        "negative": "Negative",
-                        "positive": "Positive",
-                        "mixed": "Mixed",
-                        "unclear": "Unclear",
-                    }
-                    selected_polarities = st.multiselect(
-                        "Show mention types",
-                        options=list(polarity_labels),
-                        default=list(polarity_labels),
-                        format_func=lambda value: polarity_labels[value],
-                        key="theme-polarity-filter-v1",
-                    )
-                    selected_themes = st.multiselect(
-                        "Show themes",
-                        options=[item["theme"] for item in THEME_LIBRARY],
-                        default=[item["theme"] for item in theme_summary],
-                        key="theme-category-filter-v1",
-                    )
-                    evidence_frame = pd.DataFrame(theme_evidence)
-                    evidence_frame = evidence_frame[
-                        evidence_frame["polarity"].isin(selected_polarities)
-                        & evidence_frame["theme"].isin(selected_themes)
-                    ]
-                    evidence_columns = [
-                        "review_date",
-                        "rating",
-                        "theme",
-                        "severity",
-                        "polarity",
-                        "target",
-                        "resolution",
-                        "phrases",
-                        "excerpt",
-                    ]
-                    if evidence_frame.empty:
-                        st.info("No matching excerpts for these filters.")
-                    else:
-                        st.dataframe(
-                            evidence_frame[evidence_columns].rename(
-                                columns={
-                                    "review_date": "Date",
-                                    "rating": "Stars",
-                                    "theme": "Theme",
-                                    "severity": "Attention level",
-                                    "polarity": "Context label",
-                                    "target": "Likely target",
-                                    "resolution": "Resolution cue",
-                                    "phrases": "Matched phrases",
-                                    "excerpt": "Review excerpt",
-                                }
-                            ),
-                            use_container_width=True,
-                            hide_index=True,
-                        )
-
-            st.subheader("Possible anomaly signals")
-            signals = find_anomaly_signals(frame.to_dict(orient="records"))
-            if signals:
-                st.caption(
-                    "These are simple patterns for human inspection. They do not establish "
-                    "that reviews are fake, coordinated, or deliberate."
+            with st.expander("Review excerpts and context", expanded=False):
+                polarity_labels = {
+                    "negative": "Negative",
+                    "positive": "Positive",
+                    "mixed": "Mixed",
+                    "unclear": "Unclear",
+                }
+                selected_polarities = st.multiselect(
+                    "Show mention types",
+                    options=list(polarity_labels),
+                    default=list(polarity_labels),
+                    format_func=lambda value: polarity_labels[value],
+                    key="theme-polarity-filter-v1",
                 )
-                st.dataframe(
-                    pd.DataFrame(signals)[
-                        ["date", "rating", "signal", "review_text", "review_id"]
-                    ],
-                    use_container_width=True,
-                    hide_index=True,
+                selected_themes = st.multiselect(
+                    "Show themes",
+                    options=[item["theme"] for item in THEME_LIBRARY],
+                    default=[item["theme"] for item in theme_summary],
+                    key="theme-category-filter-v1",
                 )
-            else:
-                st.caption(
-                    "No repeated-text, rating/text mismatch, or unusually large daily-volume "
-                    "signals were found in the saved data."
-                )
+                evidence_frame = pd.DataFrame(theme_evidence)
+                evidence_frame = evidence_frame[
+                    evidence_frame["polarity"].isin(selected_polarities)
+                    & evidence_frame["theme"].isin(selected_themes)
+                ]
+                evidence_columns = [
+                    "review_date",
+                    "rating",
+                    "theme",
+                    "severity",
+                    "polarity",
+                    "target",
+                    "resolution",
+                    "phrases",
+                    "excerpt",
+                ]
+                if evidence_frame.empty:
+                    st.info("No matching excerpts for these filters.")
+                else:
+                    st.dataframe(
+                        evidence_frame[evidence_columns].rename(
+                            columns={
+                                "review_date": "Date",
+                                "rating": "Stars",
+                                "theme": "Theme",
+                                "severity": "Attention level",
+                                "polarity": "Context label",
+                                "target": "Likely target",
+                                "resolution": "Resolution cue",
+                                "phrases": "Matched phrases",
+                                "excerpt": "Review excerpt",
+                            }
+                        ),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
 
-            st.subheader("Recent reviews")
-            display = frame.sort_values(
-                ["review_date_parsed", "collected_at"], ascending=False, na_position="last"
+        st.subheader("Possible anomaly signals")
+        signals = find_anomaly_signals(frame.to_dict(orient="records"))
+        if signals:
+            st.caption(
+                "These counts are clues for human inspection. They do not prove that reviews are fake or coordinated."
             )
-            display["source_feed"] = display.apply(review_feed_names, axis=1)
-            visible_columns = [
-                "review_date",
-                "source_feed",
-                "rating",
-                "sentiment",
-                "sentiment_score",
-                "review_text",
-            ]
-            if source_platform == "google_play":
-                visible_columns.append("app_version")
-            st.dataframe(
-                display[visible_columns].rename(
-                    columns={
-                        "review_date": "Date",
-                        "source_feed": "Review feed(s)",
-                        "rating": "Stars",
-                        "sentiment": "Text sentiment",
-                        "sentiment_score": "Model confidence",
-                        "review_text": "Review",
-                        "app_version": "App version",
-                    }
-                ),
-                use_container_width=True,
-                hide_index=True,
+            signal_counts = (
+                pd.DataFrame(signals)["signal"]
+                .value_counts()
+                .rename_axis("Signal")
+                .reset_index(name="Reviews flagged")
             )
+            st.dataframe(signal_counts, use_container_width=True, hide_index=True)
+        else:
+            st.caption("No repeated-text, rating/text mismatch, or unusually large daily-volume signals were found.")
+
+        with st.expander("Export written reviews", expanded=False):
+            st.caption("Individual reviews are hidden from the dashboard tables; this optional export contains the collected text.")
             render_download_button(frame, app_id)
 
     runs = db.get_refresh_runs(app_id)
     if runs:
         st.subheader("Refresh history")
+        st.caption(
+            "These rows show the country-specific requests used to collect reviews. English review counts are combined above."
+        )
         runs_frame = pd.DataFrame(runs)
         runs_frame["feed"] = runs_frame.apply(
-            lambda row: (
-                play_feed_label(row.get("country", COUNTRY_CODE), row.get("language", ""))
-                if row.get("device") == "android"
-                else f"Apple App Store ({row.get('language', '').upper()})"
-                if row.get("device") == "apple_store"
-                else "Google Business Profile CSV"
-                if row.get("device") == "google_business"
-                else "Reddit CSV"
-                if row.get("device") == "reddit"
-                else "Apple App Store CSV"
-                if row.get("device") == "apple_store_csv"
-                else "Imported CSV"
-            ),
+            lambda row: play_feed_label(row.get("country", COUNTRY_CODE), row.get("language", "")),
             axis=1,
         )
         st.dataframe(
-            runs_frame[
-                ["finished_at", "feed", "review_count", "status", "detail"]
-            ].rename(
+            runs_frame[["finished_at", "feed", "review_count", "status", "detail"]].rename(
                 columns={
                     "finished_at": "Finished",
                     "feed": "Feed",
@@ -925,11 +904,11 @@ if app_id:
 with st.expander("How to interpret this dashboard"):
     st.markdown(
         """
-        - Sentiment describes the wording of a review, not the reviewer's intent.
-        - A star/text mismatch can be sarcasm, a mixed experience, or a model error.
-        - Repeated wording and volume spikes can have benign explanations, including campaigns or common templates.
-        - Reviews are a sample of written reviews returned by collectors or included in uploaded CSV files; rating-only submissions are not included here.
-        - Reddit and public Google Business Profile sources use CSV import in this app; it does not scrape those websites.
-        - The local model card reports English, Hindi, and Hinglish support, but its published evaluation is not specific to these review sources.
+        - The average and histogram come from Google Play's listing summary and include rating-only submissions; they are not calculated from the fetched written-review sample.
+        - The install count is shown as the public range Google Play returns, not an exact download total.
+        - Sentiment describes review wording, not a reviewer's intent. The model may miss sarcasm, mixed experiences, or language nuances.
+        - The four Play Store feeds are fetched automatically. Hinglish is not a separate Play Store feed.
+        - Keyword, theme, and anomaly counts are clues for review, not proof of manipulation or misconduct.
+        - The review collector is unofficial, uses an undocumented endpoint, and may be blocked or stop working.
         """
     )

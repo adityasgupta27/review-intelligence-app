@@ -4,7 +4,7 @@ import hashlib
 from datetime import date, datetime
 from typing import Any
 
-from google_play_scraper import Sort, reviews as scrape_reviews
+from google_play_scraper import Sort, app as scrape_app, reviews as scrape_reviews
 
 
 class ReviewCollectionError(RuntimeError):
@@ -140,3 +140,42 @@ def fetch_reviews(
         ) from exc
 
     return normalize_reviews(rows, fallback_language=language)
+
+
+def fetch_app_metrics(
+    app_id: str,
+    country: str = "in",
+    language: str = "en",
+) -> dict[str, Any]:
+    """Fetch listing-wide Play Store ratings and the public install range."""
+    try:
+        details = scrape_app(app_id, lang=language, country=country)
+    except Exception as exc:
+        raise ReviewCollectionError(
+            "The Google Play listing summary could not be retrieved. Review collection can still continue. "
+            f"Details: {str(exc)[:300]}"
+        ) from exc
+
+    raw_histogram = details.get("histogram") or []
+    histogram = []
+    for value in raw_histogram[:5]:
+        try:
+            histogram.append(int(value or 0))
+        except (TypeError, ValueError, OverflowError):
+            histogram.append(0)
+    histogram.extend([0] * (5 - len(histogram)))
+    try:
+        average_rating = float(details["score"]) if details.get("score") is not None else None
+    except (TypeError, ValueError, OverflowError):
+        average_rating = None
+    try:
+        rating_count = int(details["ratings"]) if details.get("ratings") is not None else None
+    except (TypeError, ValueError, OverflowError):
+        rating_count = None
+
+    return {
+        "average_rating": average_rating,
+        "rating_count": rating_count,
+        "installs_display": str(details.get("installs") or "") or None,
+        "histogram": histogram,
+    }
