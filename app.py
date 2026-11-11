@@ -677,6 +677,7 @@ if app_id and is_play_store and source_mode in {"url", "csv"}:
         st.subheader("Positive and negative keywords")
         st.caption(
             "The supplied keyword lists are matched against saved review text. Counts are distinct reviews containing each word or phrase, split into the three language groups above. Repeated mentions in one review count once."
+            " A keyword match is not a model sentiment judgment; negation and context can change what a phrase means. Use search to read the matching reviews."
         )
         keyword_rows = count_curated_keywords(frame.to_dict(orient="records"))
         positive_frame = pd.DataFrame(
