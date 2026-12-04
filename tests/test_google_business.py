@@ -55,6 +55,8 @@ class GoogleBusinessTests(unittest.TestCase):
         self.assertEqual([row["review_id"] for row in reviews], ["r1", "r2"])
         self.assertEqual(metadata["place_id"], "place-1")
         self.assertEqual(session.request.call_args_list[0].kwargs["headers"]["X-API-Key"], "secret")
+        self.assertFalse(session.request.call_args_list[0].kwargs["json"]["download_images"])
+        self.assertFalse(session.request.call_args_list[0].kwargs["json"]["export_csv_after_scrape"])
 
 
 if __name__ == "__main__":

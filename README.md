@@ -67,6 +67,16 @@ Google Business review collection is provided by the separate `google-reviews-sc
 
 The API key is optional only when the scraper API has no active keys configured. If the service is hosted, use its reachable HTTPS URL and configure a key on the scraper service. Do not expose an unauthenticated scraper API to the public internet. The scraper service itself needs a persistent review database and a browser-capable host with Chrome/Selenium dependencies; a normal Streamlit deployment does not provide those by itself. Keep Google scraper account and platform restrictions in mind, since scraping can be limited, changed, or blocked by Google. This project stores a copy of fetched review fields; it does not mirror review images or owner-response history.
 
+For this integration, the review app asks the scraper API to skip image downloads and its duplicate per-place CSV export. Those optional post-scrape tasks are not used by the sentiment dashboard. This reduces extra work after reviews have been collected; the time Google Maps takes to load and reveal reviews can still vary by listing, browser, and network.
+
+## Deploying both services on Railway
+
+Deploy this dashboard and `google-reviews-scraper-pro` as two services in the same Railway project and environment. Give only the dashboard a public domain. Keep the scraper service private; dashboard users open one dashboard URL and Google Business requests are sent to the scraper over Railway private networking.
+
+On the dashboard service, configure `REVIEW_DB_BACKEND=supabase`, `SUPABASE_DB_URL`, and `GOOGLE_BUSINESS_API_URL` as Railway variables. Set `GOOGLE_BUSINESS_API_URL` to `http://${{GoogleScraper.RAILWAY_PRIVATE_DOMAIN}}:${{GoogleScraper.PORT}}` if the scraper service is named `GoogleScraper` and its `PORT` is `8000`. The Supabase connection string is a secret: enter it in Railway's variable editor and never commit it. The scraper service needs a Railway volume mounted at `/data` and `SCRAPER_DB_PATH=/data/reviews.db`. Do not generate a public domain for that service.
+
+The scraper image includes headless Chromium. Railway's free service memory limits may be too small for Chromium scraping or for loading the local sentiment model; monitor deployment logs and usage. Google may limit or block scraping, and the scraper service must be restarted or redeployed after configuration changes.
+
 ## Run in VS Code
 
 Open the project folder in VS Code, select **Terminal → New Terminal**, then run:

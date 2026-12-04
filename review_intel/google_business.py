@@ -125,7 +125,20 @@ class GoogleBusinessScraperClient:
         if limit < 1:
             raise GoogleBusinessScraperError("Choose at least one review to fetch.")
         job = self._request(
-            "POST", "/scrape", json={"url": url, "max_reviews": int(limit), "sort_by": "newest"}
+            "POST",
+            "/scrape",
+            json={
+                "url": url,
+                "max_reviews": int(limit),
+                "sort_by": "newest",
+                # Review Intelligence doesn't consume review photos. Skipping
+                # this optional post-scrape download saves time without
+                # changing which text reviews are collected.
+                "download_images": False,
+                # This app reads reviews through the API and persists them in
+                # its own DB, so rewriting a second full CSV is redundant.
+                "export_csv_after_scrape": False,
+            },
         )
         job_id = str(job.get("job_id") or "")
         if not job_id:
