@@ -67,7 +67,15 @@ def normalize_reviews(
         text_value = next(
             (
                 row.get(name)
-                for name in ("content", "review_text", "body", "text", "comment", "review")
+                for name in (
+                    "content",
+                    "review_text",
+                    "text_en",
+                    "body",
+                    "text",
+                    "comment",
+                    "review",
+                )
                 if isinstance(row.get(name), str) and row.get(name).strip()
             ),
             "",
