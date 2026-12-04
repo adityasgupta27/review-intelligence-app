@@ -1,9 +1,11 @@
 import unittest
 
 from review_intel.comparison import (
+    build_google_business_company_summary,
     build_company_summary,
     build_keyword_comparison_rows,
     parse_comparison_entries,
+    parse_google_business_comparison_entries,
 )
 
 
@@ -38,6 +40,39 @@ class ComparisonTests(unittest.TestCase):
         )
         self.assertEqual(len(one_entry), 1)
         self.assertIn("at least two", one_error[0])
+
+    def test_parses_labeled_google_business_urls_and_rejects_duplicates(self) -> None:
+        entries, errors = parse_google_business_comparison_entries(
+            "GoNanny | https://www.google.com/maps/place/GoNanny?entry=ttu&cid=123\n"
+            "Other | https://maps.app.goo.gl/example"
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual([entry["label"] for entry in entries], ["GoNanny", "Other"])
+        self.assertTrue(entries[0]["app_id"].startswith("gbp-"))
+
+        duplicates, duplicate_errors = parse_google_business_comparison_entries(
+            "https://www.google.com/maps/place/GoNanny?entry=ttu\n"
+            "https://www.google.com/maps/place/GoNanny?g_ep=123"
+        )
+        self.assertEqual(len(duplicates), 1)
+        self.assertIn("included more than once", duplicate_errors[0])
+
+    def test_google_business_summary_uses_only_rated_written_reviews(self) -> None:
+        summary = build_google_business_company_summary(
+            label="Profile A",
+            app_id="gbp-a",
+            app_url="https://www.google.com/maps/place/A",
+            reviews=[
+                {"review_id": "1", "review_text": "Great", "rating": 5, "sentiment": "positive"},
+                {"review_id": "2", "review_text": "Poor", "rating": 1, "sentiment": "negative"},
+                {"review_id": "3", "review_text": "No stars", "rating": None, "sentiment": "neutral"},
+            ],
+        )
+        self.assertEqual(summary["written_reviews"], 3)
+        self.assertEqual(summary["rating_count"], 2)
+        self.assertEqual(summary["average_rating"], 3)
+        self.assertEqual(summary["histogram"], [1, 0, 0, 0, 1])
+        self.assertIsNone(summary["installs_display"])
 
     def test_summarizes_sentiment_and_listing_wide_rating_metrics(self) -> None:
         summary = build_company_summary(

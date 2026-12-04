@@ -5,14 +5,14 @@ A beginner-friendly Streamlit dashboard for collecting Google Play reviews and e
 ## Channels in this version
 
 - **Google Play:** Active. Paste a Play Store listing URL or upload a CSV. The app automatically requests India-English, US-English, UK-English, and India-Hindi feeds. Hinglish is not a separate Play Store feed; Hinglish wording may occur in those reviews and is handled by the local sentiment model.
-- **Google Business Profile:** Displayed as a placeholder. URL fetching and CSV import are not enabled yet.
+- **Google Business Profile:** Paste a Google Maps business URL. The app calls the separately running Google Reviews Scraper Pro API, copies returned written reviews into the app's configured database, and analyzes that saved copy. CSV import is not enabled for this channel.
 - **Justdial:** Displayed as a placeholder. URL fetching and CSV import are not enabled yet.
 
 Google Play review collection uses an unofficial open-source scraper and an undocumented endpoint. It may be blocked, change, or stop working, and may conflict with Google's instructions. The app does not hide or bypass blocks.
 
 ## Using the dashboard
 
-1. Choose Google Play, Google Business Profile, or Justdial. Only Google Play is active.
+1. Choose Google Play or Google Business Profile. Justdial remains a placeholder.
 2. For Google Play, provide either a listing URL/package ID or a CSV file, then click **Use source**. Use one input at a time.
 3. Set the review count from zero to the maximum available. For a URL, the limit is **500 newest reviews per feed** across four automatic Play Store requests (India-English, US-English, UK-English, and India-Hindi), or up to **2,000 feed results** in a fetch. The same review can appear in more than one feed, so the number of unique saved reviews can be lower. This does not guarantee the full lifetime history. For a CSV, **All uploaded reviews** means every usable row in the file; there is no app-side row cap.
 4. Click **Fetch reviews and analyze** or **Import reviews and analyze**. The app stores the reviews and automatically runs the local sentiment analysis.
@@ -28,7 +28,9 @@ For CSV imports, a review-text column such as review_text or content is required
 - **Positive and negative keywords** uses the supplied curated lists, including English and Romanized Hindi terms. Each keyword count is the number of distinct saved reviews containing that word or phrase; repeating it in the same review counts once. Counts are also split into English, Hindi, and Hinglish. A list match is not a model sentiment judgment; negation and context can change meaning.
 - **Keyword search** returns all saved reviews for the selected app that contain the entered word or phrase.
 - **Compare multiple companies** is available for Google Play. Enter two or more listing URLs, one per line; an optional company label can precede a URL as `Company | URL`. Choose a newest-review limit per feed, then fetch and compare each app's written-review sentiment, store-wide star-rating counts and histogram, and supplied keyword matches by URL. Search a keyword to see the matching reviews for each app. Each app is stored under its own package ID and deduplicated independently.
-- In comparison mode, the selected review limit applies to each of four feeds for each URL (up to 2,000 feed results per company). Google Business Profile and Justdial comparison remain unavailable while those channels are placeholders.
+- **Compare multiple Google Business profiles** is available in the Google Business channel. Enter two or more Google Maps listing URLs, optionally labeled as `Company | URL`, then choose a per-profile review cap. The app requests each profile from the configured scraper API and compares saved-review sentiment, average written-review rating, star counts, curated keyword counts, and search matches. Google Business rating metrics use only written reviews returned by the scraper; they do not include rating-only submissions or represent Google's overall listing rating. This comparison requires the scraper service to be running and configured as described below.
+- For Play Store comparison, the selected review limit applies to each of four feeds for each URL (up to 2,000 feed results per company). Justdial comparison remains unavailable.
+- For Google Business Profile, set a maximum of up to 5,000 reviews for a fetch. The actual number may be lower because Google can limit the visible review list or the scraper may already have a smaller collection. Each fetched review is stored in this app's database and later dashboard visits read the stored copy; a later fetch refreshes/updates it. The rating average and histogram are calculated only from the collected written reviews. They do not represent Google's overall listing rating or rating-only submissions.
 - **Key phrases and themes** continues to use the caregiving-focused starter library. **Review excerpts and context** remains available in its expander.
 - Individual review tables are hidden to reduce clutter. A collapsed export section is available if you need the collected text.
 
@@ -55,6 +57,15 @@ The app does not upload old data automatically. After setting up .env, run:
 This copies your sources, written reviews, saved sentiment, feed memberships, refresh history, and Play Store listing metrics. It keeps the original SQLite file. Repeating the migration does not overwrite rows already in Supabase.
 
 This local app uses a database connection string with database-level access. Keep its password private and do not place it in browser code or a public deployment.
+
+## Google Business scraper service
+
+Google Business review collection is provided by the separate `google-reviews-scraper-pro` project. This app acts as its client; it does not embed the browser scraper. Start that service first, then set these variables in this app's `.env` (or in Railway's app service variables):
+
+    GOOGLE_BUSINESS_API_URL=http://127.0.0.1:8000
+    GOOGLE_BUSINESS_API_KEY=your-service-api-key
+
+The API key is optional only when the scraper API has no active keys configured. If the service is hosted, use its reachable HTTPS URL and configure a key on the scraper service. Do not expose an unauthenticated scraper API to the public internet. The scraper service itself needs a persistent review database and a browser-capable host with Chrome/Selenium dependencies; a normal Streamlit deployment does not provide those by itself. Keep Google scraper account and platform restrictions in mind, since scraping can be limited, changed, or blocked by Google. This project stores a copy of fetched review fields; it does not mirror review images or owner-response history.
 
 ## Run in VS Code
 

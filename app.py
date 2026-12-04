@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import hashlib
+import os
 from io import BytesIO
 from urllib.parse import parse_qs, urlparse
 
@@ -12,9 +13,11 @@ import streamlit as st
 from review_intel import database as db
 from review_intel.anomalies import find_anomaly_signals
 from review_intel.comparison import (
+    build_google_business_company_summary,
     build_company_summary,
     build_keyword_comparison_rows,
     parse_comparison_entries,
+    parse_google_business_comparison_entries,
 )
 from review_intel.keywords import (
     LANGUAGE_LABELS,
@@ -27,6 +30,11 @@ from review_intel.play_store import (
     fetch_app_metrics as fetch_play_store_metrics,
     fetch_reviews as fetch_play_store_reviews,
     normalize_reviews,
+)
+from review_intel.google_business import (
+    GoogleBusinessScraperClient,
+    GoogleBusinessScraperError,
+    validate_google_maps_url,
 )
 from review_intel.sentiment import MODEL_NAME, SentimentModelError, classify_texts
 from review_intel.themes import THEME_LIBRARY, analyze_review_themes
@@ -172,6 +180,58 @@ def ensure_play_store_sources(
     ]
 
 
+def ensure_google_business_source(app_id: str, app_url: str) -> list[dict]:
+    db.upsert_source(
+        app_id=app_id,
+        app_url=app_url,
+        country="in",
+        language="auto",
+        device="google_business",
+    )
+    return [
+        source for source in db.get_sources(app_id)
+        if source["device"] == "google_business"
+    ]
+
+
+def fetch_and_analyze_google_business(app_id: str, app_url: str, review_limit: int) -> dict:
+    source = ensure_google_business_source(app_id, app_url)[0]
+    started_at = db.utc_now()
+    try:
+        client = GoogleBusinessScraperClient()
+        with st.status("Starting Google Business Profile review collection…", expanded=False) as progress:
+            reviews, metadata = client.fetch_reviews(
+                app_url,
+                review_limit,
+                on_progress=lambda message: progress.update(label=message, state="running"),
+            )
+            progress.update(label=f"Received {len(reviews):,} written reviews", state="complete")
+        db.upsert_reviews(source["source_key"], reviews)
+        db.mark_source_synced(source["source_key"])
+        db.record_refresh(
+            source["source_key"], started_at, len(reviews), None,
+            "success" if reviews else "empty",
+            str(metadata.get("warning") or ""),
+        )
+        analysis_error = analyze_saved_reviews(app_id)
+        return {
+            "app_id": app_id,
+            "outcomes": [{"feed": "Google Business Profile", "count": len(reviews), "status": "success", "detail": ""}],
+            "metadata_error": "",
+            "analysis_error": analysis_error,
+            "warning": metadata.get("warning") or "",
+        }
+    except GoogleBusinessScraperError as exc:
+        db.record_refresh(source["source_key"], started_at, 0, None, "failed", str(exc))
+        return {
+            "app_id": app_id,
+            "outcomes": [{"feed": "Google Business Profile", "count": 0, "status": "failed", "detail": str(exc)}],
+            "metadata_error": "",
+            "analysis_error": "",
+            "warning": "",
+        }
+
+
 def analyze_saved_reviews(app_id: str) -> str:
     unanalyzed_rows = [
         row for row in db.get_reviews(app_id)
@@ -272,6 +332,7 @@ if "comparison_active_v1" not in st.session_state:
     st.session_state["comparison_active_v1"] = False
     st.session_state["comparison_items_v1"] = []
     st.session_state["comparison_results_v1"] = []
+    st.session_state["comparison_channel_v1"] = ""
 
 channel_label = st.selectbox(
     "1. Choose a review channel",
@@ -287,8 +348,11 @@ if channel_label != st.session_state.get("active_channel"):
     st.session_state.pop("review_count_limit_v2", None)
     st.session_state["comparison_active_v1"] = False
     st.session_state["comparison_items_v1"] = []
+    st.session_state["comparison_channel_v1"] = ""
 
 is_play_store = channel == "google_play"
+is_google_business = channel == "google_business"
+is_supported_channel = is_play_store or is_google_business
 if is_play_store:
     st.caption(
         "Google Play collection is automatic: English reviews from India, the US, and UK, plus Hindi reviews from India. "
@@ -298,6 +362,13 @@ if is_play_store:
         "Google Play collection uses an unofficial community scraper and an undocumented endpoint. "
         "It may be blocked or stop working, and collection may conflict with Google's instructions."
     )
+elif is_google_business:
+    st.caption(
+        "Paste a Google Maps business listing URL. The configured scraper service collects reviews, "
+        "then this app stores them in its own database and runs local sentiment and keyword analysis."
+    )
+    if not os.getenv("GOOGLE_BUSINESS_API_URL"):
+        st.warning("Google Business fetching needs GOOGLE_BUSINESS_API_URL configured for the scraper API service.")
 else:
     st.info(
         f"{channel_label} is a placeholder for now. URL fetching, CSV import, and analysis for this channel "
@@ -347,9 +418,63 @@ if is_play_store:
                 st.session_state.pop("source_csv_upload_v2", None)
                 st.session_state["comparison_items_v1"] = comparison_items
                 st.session_state["comparison_active_v1"] = True
+                st.session_state["comparison_channel_v1"] = "google_play"
                 comparison_results = []
                 for company in comparison_items:
                     result = fetch_and_analyze_play_store_app(
+                        company["app_id"],
+                        company["app_url"],
+                        int(comparison_review_limit),
+                    )
+                    comparison_results.append({**company, **result})
+                st.session_state["comparison_results_v1"] = comparison_results
+                st.rerun()
+elif is_google_business:
+    with st.expander("Compare multiple Google Business profiles", expanded=False):
+        st.caption(
+            "Enter two or more Google Maps business listing URLs, one per line. Add an optional label before a vertical bar."
+        )
+        with st.form("compare-google-business-form-v1"):
+            comparison_urls = st.text_area(
+                "Google Maps business URLs to compare",
+                key="comparison_google_business_urls_input_v1",
+                placeholder=(
+                    "Company A | https://www.google.com/maps/place/Business+A/...\n"
+                    "Company B | https://www.google.com/maps/place/Business+B/..."
+                ),
+                height=120,
+            )
+            comparison_review_limit = st.slider(
+                "Maximum newest reviews per profile",
+                min_value=0,
+                max_value=5000,
+                value=200,
+                step=1,
+                help="Each profile is scraped separately through the configured Google Reviews Scraper Pro service. Google may expose fewer reviews than requested.",
+                key="comparison_google_business_review_count_v1",
+            )
+            compare_submit = st.form_submit_button(
+                "Fetch and compare profiles",
+                type="primary",
+            )
+
+        if compare_submit:
+            comparison_items, comparison_errors = parse_google_business_comparison_entries(comparison_urls)
+            if comparison_errors:
+                for error in comparison_errors:
+                    st.error(error)
+            elif comparison_review_limit == 0:
+                st.error("Choose at least one review per profile before fetching.")
+            else:
+                clear_selected_source()
+                st.session_state["source_url_input_v2"] = ""
+                st.session_state.pop("source_csv_upload_v2", None)
+                st.session_state["comparison_items_v1"] = comparison_items
+                st.session_state["comparison_active_v1"] = True
+                st.session_state["comparison_channel_v1"] = "google_business"
+                comparison_results = []
+                for company in comparison_items:
+                    result = fetch_and_analyze_google_business(
                         company["app_id"],
                         company["app_url"],
                         int(comparison_review_limit),
@@ -364,8 +489,12 @@ with st.form("source-selection-v2"):
         source_url = st.text_input(
             "2. Listing URL",
             key="source_url_input_v2",
-            placeholder="https://play.google.com/store/apps/details?id=com.example.app",
-            disabled=not is_play_store,
+            placeholder=(
+                "https://www.google.com/maps/place/Business+Name/..."
+                if is_google_business
+                else "https://play.google.com/store/apps/details?id=com.example.app"
+            ),
+            disabled=not is_supported_channel,
         )
     with csv_col:
         source_csv = st.file_uploader(
@@ -373,14 +502,28 @@ with st.form("source-selection-v2"):
             type=["csv"],
             key="source_csv_upload_v2",
             disabled=not is_play_store,
-            help="Use either a Play Store URL or a CSV file for each collection.",
+            help="CSV import is currently available for Google Play only.",
         )
-    use_source = st.form_submit_button("Use source", disabled=not is_play_store)
+    use_source = st.form_submit_button("Use source", disabled=not is_supported_channel)
 
 if use_source:
     if source_url.strip() and source_csv is not None:
         clear_selected_source()
         st.error("Use either a listing URL or a CSV file at a time. Remove one, then click Use source again.")
+    elif source_url.strip() and is_google_business:
+        try:
+            business_url = validate_google_maps_url(source_url)
+            business_id = hashlib.sha256(business_url.encode("utf-8")).hexdigest()[:20]
+            st.session_state["app_id"] = f"gbp-{business_id}"
+            st.session_state["app_url"] = business_url
+            st.session_state["source_mode"] = "google_business_url"
+            st.session_state["pending_csv_reviews"] = []
+            st.session_state["comparison_active_v1"] = False
+            st.session_state.pop("review_count_limit_v2", None)
+            st.success("Google Business Profile listing selected.")
+        except GoogleBusinessScraperError as exc:
+            clear_selected_source()
+            st.error(str(exc))
     elif source_url.strip():
         parsed_id, parse_error = parse_play_store_app_id(source_url)
         if parse_error:
@@ -427,17 +570,19 @@ app_id = st.session_state.get("app_id", "")
 source_mode = st.session_state.get("source_mode", "")
 all_reviews: list[dict] = []
 
-if app_id and is_play_store and source_mode in {"url", "csv"}:
-    if source_mode == "url":
+if app_id and ((is_play_store and source_mode in {"url", "csv"}) or (is_google_business and source_mode == "google_business_url")):
+    if source_mode == "google_business_url":
+        selected_sources = ensure_google_business_source(app_id, st.session_state["app_url"])
+    elif source_mode == "url":
         source_specs = list(PLAY_STORE_FEEDS.values())
-    else:
+        selected_sources = ensure_play_store_sources(
+            app_id, st.session_state["app_url"], source_specs
+        )
+    elif source_mode == "csv":
         source_specs = [("in", "auto")]
-
-    selected_sources = ensure_play_store_sources(
-        app_id,
-        st.session_state["app_url"],
-        source_specs,
-    )
+        selected_sources = ensure_play_store_sources(
+            app_id, st.session_state["app_url"], source_specs
+        )
 
     last_result = st.session_state.pop("last_fetch_result_v2", None)
     if last_result and last_result.get("app_id") == app_id:
@@ -450,9 +595,14 @@ if app_id and is_play_store and source_mode in {"url", "csv"}:
             )
         elif outcomes and all(item["status"] != "failed" for item in outcomes):
             st.info("The fetch completed, but no written reviews were returned.")
-        with st.expander("Per-region fetch details", expanded=False):
+        with st.expander(
+            "Per-region fetch details" if is_play_store else "Scraper fetch details",
+            expanded=False,
+        ):
             st.caption(
                 "These rows describe the separate Play Store region requests. The dashboard combines all English regions into one English review count."
+                if is_play_store
+                else "The result shown is from the Google Business scraper service."
             )
             for item in outcomes:
                 if item["status"] == "failed":
@@ -464,7 +614,15 @@ if app_id and is_play_store and source_mode in {"url", "csv"}:
         if last_result.get("analysis_error"):
             st.error(f"Reviews were saved, but local sentiment analysis could not finish: {last_result['analysis_error']}")
 
-    if source_mode == "url":
+    if source_mode == "google_business_url":
+        slider_max = 5000
+        slider_default = 200
+        slider_label = "3. Maximum number of Google Business reviews to fetch"
+        slider_help = (
+            "The selected limit is sent to the scraper service. Google may show only a subset, and the scraper's "
+            "stored review history or account/session limits may reduce what it returns."
+        )
+    elif source_mode == "url":
         slider_max = 500
         slider_default = 200
         slider_label = "3. Number of newest reviews per automatic feed"
@@ -493,12 +651,16 @@ if app_id and is_play_store and source_mode in {"url", "csv"}:
             selected_count_label = (
                 "all available reviews (up to 500 per feed)"
                 if source_mode == "url"
+                else "all reviews up to the selected Google Business limit"
+                if source_mode == "google_business_url"
                 else "all usable reviews in the uploaded CSV"
             )
         else:
             selected_count_label = (
                 f"{review_limit:,} reviews per feed"
                 if source_mode == "url"
+                else f"up to {review_limit:,} Google Business reviews"
+                if source_mode == "google_business_url"
                 else f"{review_limit:,} reviews"
             )
         st.caption(f"Selected: {selected_count_label}.")
@@ -507,14 +669,23 @@ if app_id and is_play_store and source_mode in {"url", "csv"}:
         st.info("There are no usable CSV reviews to import.")
 
     st.subheader("4. Fetch and analyze")
-    fetch_label = "Fetch reviews and analyze" if source_mode == "url" else "Import reviews and analyze"
+    fetch_label = "Fetch reviews and analyze" if source_mode in {"url", "google_business_url"} else "Import reviews and analyze"
     if st.button(
         fetch_label,
         type="primary",
         disabled=review_limit == 0 or not selected_sources,
         key="fetch_reviews_v2",
     ):
-        if source_mode == "url":
+        if source_mode == "google_business_url":
+            fetch_result = fetch_and_analyze_google_business(
+                app_id, st.session_state["app_url"], int(review_limit)
+            )
+            outcomes = fetch_result["outcomes"]
+            metadata_error = ""
+            analysis_error = fetch_result["analysis_error"]
+            if fetch_result.get("warning"):
+                st.warning(f"Scraper limitation: {fetch_result['warning']}")
+        elif source_mode == "url":
             fetch_result = fetch_and_analyze_play_store_app(
                 app_id,
                 st.session_state["app_url"],
@@ -562,7 +733,11 @@ if app_id and is_play_store and source_mode in {"url", "csv"}:
         }
         st.rerun()
 
-    if source_mode == "url":
+    if source_mode == "google_business_url":
+        st.caption(
+            "Reviews are requested through the separate Google Business scraper service. The fetched review copy is saved in this app's configured database (SQLite or Supabase) and reused on later visits."
+        )
+    elif source_mode == "url":
         st.caption(
             "Reviews are fetched newest first from the India-English, US-English, UK-English, and India-Hindi feeds. "
             "Hinglish may appear within those feeds; the local sentiment model supports Hinglish wording."
@@ -570,30 +745,31 @@ if app_id and is_play_store and source_mode in {"url", "csv"}:
     else:
         st.caption("The uploaded file is stored with this listing in the selected database. Its review text is analyzed locally.")
 
+    expected_device = "google_business" if is_google_business else "android"
     all_reviews = [
         row for row in db.get_reviews(app_id)
-        if row.get("device") == "android"
+        if row.get("device") == expected_device
     ]
-if app_id and is_play_store and source_mode in {"url", "csv"}:
+if app_id and ((is_play_store and source_mode in {"url", "csv"}) or (is_google_business and source_mode == "google_business_url")):
     st.divider()
     st.subheader("5. Review intelligence")
     frame = pd.DataFrame(all_reviews)
     if frame.empty:
         st.info("No written reviews have been saved for this source yet.")
-        store_metrics = db.get_play_store_metrics(app_id)
+        store_metrics = db.get_play_store_metrics(app_id) if is_play_store else None
         metric_cols = st.columns(4)
-        metric_cols[0].metric(
-            "Play Store installs",
-            (store_metrics or {}).get("installs_display") or "—",
-        )
+        if is_play_store:
+            metric_cols[0].metric("Play Store installs", (store_metrics or {}).get("installs_display") or "—")
+        else:
+            metric_cols[0].metric("Collected listing", "Google Business")
         average_rating = (store_metrics or {}).get("average_rating")
         metric_cols[1].metric(
-            "Average store rating",
+            "Average store rating" if is_play_store else "Average review rating",
             f"{average_rating:.2f} / 5" if average_rating is not None else "—",
         )
         rating_count = (store_metrics or {}).get("rating_count")
         metric_cols[2].metric(
-            "All star ratings",
+            "All star ratings" if is_play_store else "Written reviews with ratings",
             f"{rating_count:,}" if rating_count is not None else "—",
         )
         metric_cols[3].metric("Collected written reviews", "0")
@@ -606,8 +782,13 @@ if app_id and is_play_store and source_mode in {"url", "csv"}:
                 "Ratings include people who left a star rating without writing a review. "
                 "Installs are shown using Google's public range."
             )
-        else:
+        elif is_play_store:
             st.caption("Store-wide figures appear after fetching a Play Store URL.")
+        else:
+            st.caption(
+                "Google Business rating figures are calculated only from collected written reviews; "
+                "the scraper does not provide the listing-wide rating summary."
+            )
         histogram = (store_metrics or {}).get("histogram") or []
         if len(histogram) == 5 and sum(histogram) > 0:
             ratings_chart = pd.DataFrame(
@@ -656,8 +837,7 @@ if app_id and is_play_store and source_mode in {"url", "csv"}:
                     st.session_state["analysis_error_for_app"] = app_id
                     st.error(str(exc))
 
-        frame = pd.DataFrame(db.get_reviews(app_id))
-        frame = frame[frame["device"] == "android"].copy()
+        frame = pd.DataFrame(all_reviews)
         frame["rating"] = pd.to_numeric(frame["rating"], errors="coerce")
         frame["review_date_parsed"] = pd.to_datetime(
             frame["review_date"], errors="coerce", utc=True
@@ -665,23 +845,25 @@ if app_id and is_play_store and source_mode in {"url", "csv"}:
         frame["review_language"] = frame.apply(
             lambda row: detect_review_language(row.to_dict()), axis=1
         )
-        store_metrics = db.get_play_store_metrics(app_id)
+        store_metrics = db.get_play_store_metrics(app_id) if is_play_store else None
         analyzed_count = int(frame["sentiment"].notna().sum())
         written_count = int(len(frame))
         metric_cols = st.columns(4)
-        metric_cols[0].metric(
-            "Play Store installs",
-            (store_metrics or {}).get("installs_display") or "—",
-        )
+        if is_play_store:
+            metric_cols[0].metric("Play Store installs", (store_metrics or {}).get("installs_display") or "—")
+        else:
+            metric_cols[0].metric("Collected listing", "Google Business")
         average_rating = (store_metrics or {}).get("average_rating")
         metric_cols[1].metric(
-            "Average store rating",
-            f"{average_rating:.2f} / 5" if average_rating is not None else "—",
+            "Average store rating" if is_play_store else "Average written-review rating",
+            f"{average_rating:.2f} / 5" if average_rating is not None else (
+                f"{frame['rating'].dropna().mean():.2f} / 5" if frame["rating"].notna().any() else "—"
+            ),
         )
         rating_count = (store_metrics or {}).get("rating_count")
         metric_cols[2].metric(
-            "All star ratings",
-            f"{rating_count:,}" if rating_count is not None else "—",
+            "All star ratings" if is_play_store else "Written reviews with ratings",
+            f"{rating_count:,}" if rating_count is not None else f"{int(frame['rating'].notna().sum()):,}",
         )
         metric_cols[3].metric("Collected written reviews", f"{written_count:,}")
         language_cols = st.columns(3)
@@ -697,6 +879,11 @@ if app_id and is_play_store and source_mode in {"url", "csv"}:
                 "The average, rating count, and star distribution include people who left a rating without writing a review. "
                 "Installs are shown using Google's public range."
             )
+        elif is_google_business:
+            st.caption(
+                "Google Business rating figures below are calculated only from the written reviews returned by the scraper. "
+                "The scraper API does not provide the business's overall star rating or unrated review counts."
+            )
         else:
             st.caption(
                 "Store-wide install and rating figures appear after fetching a Play Store URL. "
@@ -705,6 +892,8 @@ if app_id and is_play_store and source_mode in {"url", "csv"}:
 
         chart_left, chart_right = st.columns(2)
         histogram = (store_metrics or {}).get("histogram") or []
+        if is_google_business:
+            histogram = [int((frame["rating"] == star).sum()) for star in range(1, 6)]
         if len(histogram) == 5 and sum(histogram) > 0:
             ratings_chart = pd.DataFrame(
                 {
@@ -718,14 +907,14 @@ if app_id and is_play_store and source_mode in {"url", "csv"}:
                         ratings_chart,
                         x="Stars",
                         y="Ratings",
-                        title="All Play Store ratings (India listing)",
+                    title="All Play Store ratings (India listing)" if is_play_store else "Google Business written-review ratings",
                         color_discrete_sequence=["#e6a23c"],
                     ),
                     use_container_width=True,
                 )
         else:
             with chart_left:
-                st.info("The Play Store star distribution is not available for this listing.")
+                st.info("No star-rating distribution is available for this listing sample.")
 
         if analyzed_count:
             sentiment_chart = (
@@ -1013,13 +1202,21 @@ if app_id and is_play_store and source_mode in {"url", "csv"}:
             hide_index=True,
         )
 
-if is_play_store and st.session_state.get("comparison_active_v1"):
+comparison_channel = st.session_state.get("comparison_channel_v1", "")
+comparison_active_for_channel = bool(
+    st.session_state.get("comparison_active_v1")
+    and ((is_play_store and comparison_channel == "google_play")
+         or (is_google_business and comparison_channel == "google_business"))
+)
+if comparison_active_for_channel:
     comparison_items = st.session_state.get("comparison_items_v1", [])
     comparison_results = st.session_state.get("comparison_results_v1", [])
     st.divider()
     st.header("Company comparison")
     st.caption(
-        "Sentiment counts use collected written reviews. Average rating, total star-rating count, and the star chart come from each Play Store listing and include rating-only submissions."
+        "Sentiment counts use collected written reviews. Average rating and star distribution are calculated from the written-review sample returned for each Google Business profile."
+        if is_google_business
+        else "Sentiment counts use collected written reviews. Average rating, total star-rating count, and the star chart come from each Play Store listing and include rating-only submissions."
     )
 
     result_by_id = {result["app_id"]: result for result in comparison_results}
@@ -1036,6 +1233,8 @@ if is_play_store and st.session_state.get("comparison_active_v1"):
             st.caption(f"{received:,} feed results received; duplicate reviews are saved once.")
             if result.get("metadata_error"):
                 st.warning(f"Store rating details were not refreshed: {result['metadata_error']}")
+            if result.get("warning"):
+                st.warning(f"Scraper limitation: {result['warning']}")
             if result.get("analysis_error"):
                 st.warning(f"Some review text could not be analyzed: {result['analysis_error']}")
             for outcome in outcomes:
@@ -1045,51 +1244,68 @@ if is_play_store and st.session_state.get("comparison_active_v1"):
     reviews_by_id: dict[str, list[dict]] = {}
     comparison_summaries = []
     for company in comparison_items:
+        expected_device = "google_business" if is_google_business else "android"
         reviews = [
             row for row in db.get_reviews(company["app_id"])
-            if row.get("device") == "android"
+            if row.get("device") == expected_device
         ]
         reviews_by_id[company["app_id"]] = reviews
-        comparison_summaries.append(
-            build_company_summary(
-                label=company["label"],
-                app_id=company["app_id"],
-                app_url=company["app_url"],
-                reviews=reviews,
-                store_metrics=db.get_play_store_metrics(company["app_id"]),
-            )
+        summary_builder = (
+            build_google_business_company_summary if is_google_business else build_company_summary
         )
+        summary_kwargs = {
+            "label": company["label"],
+            "app_id": company["app_id"],
+            "app_url": company["app_url"],
+            "reviews": reviews,
+        }
+        if is_play_store:
+            summary_kwargs["store_metrics"] = db.get_play_store_metrics(company["app_id"])
+        comparison_summaries.append(summary_builder(**summary_kwargs))
 
     summary_frame = pd.DataFrame(comparison_summaries).rename(
         columns={
             "company": "Company",
-            "app_id": "Package ID",
-            "app_url": "Play Store URL",
+            "app_id": "Profile ID" if is_google_business else "Package ID",
+            "app_url": "Google Business URL" if is_google_business else "Play Store URL",
             "written_reviews": "Collected written reviews",
             "positive_reviews": "Positive text",
             "neutral_reviews": "Neutral text",
             "negative_reviews": "Negative text",
-            "average_rating": "Average store rating",
-            "rating_count": "Total star ratings",
+            "average_rating": "Average written-review rating" if is_google_business else "Average store rating",
+            "rating_count": "Written reviews with ratings" if is_google_business else "Total star ratings",
             "installs_display": "Public installs range",
         }
     )
     st.subheader("Company metrics")
+    summary_columns = (
+        [
+            "Company",
+            "Package ID",
+            "Play Store URL",
+            "Collected written reviews",
+            "Positive text",
+            "Neutral text",
+            "Negative text",
+            "Average store rating",
+            "Total star ratings",
+            "Public installs range",
+        ]
+        if is_play_store
+        else [
+            "Company",
+            "Profile ID",
+            "Google Business URL",
+            "Collected written reviews",
+            "Positive text",
+            "Neutral text",
+            "Negative text",
+            "Average written-review rating",
+            "Written reviews with ratings",
+        ]
+    )
     st.dataframe(
-        summary_frame[
-            [
-                "Company",
-                "Package ID",
-                "Play Store URL",
-                "Collected written reviews",
-                "Positive text",
-                "Neutral text",
-                "Negative text",
-                "Average store rating",
-                "Total star ratings",
-                "Public installs range",
-            ]
-        ],
+        summary_frame[summary_columns],
         use_container_width=True,
         hide_index=True,
     )
@@ -1146,14 +1362,18 @@ if is_play_store and st.session_state.get("comparison_active_v1"):
                     y="Ratings",
                     color="Stars",
                     barmode="group",
-                    title="All Play Store star ratings",
+                    title="Google Business written-review star ratings" if is_google_business else "All Play Store star ratings",
                     color_discrete_sequence=px.colors.sequential.Oranges,
                 ),
                 use_container_width=True,
             )
     else:
         with chart_right:
-            st.info("No Play Store star-distribution figures are available for these listings yet.")
+            st.info(
+                "No star ratings are available in these fetched Google Business reviews yet."
+                if is_google_business
+                else "No Play Store star-distribution figures are available for these listings yet."
+            )
 
     st.subheader("Keyword counts by company URL")
     st.caption(
@@ -1172,8 +1392,8 @@ if is_play_store and st.session_state.get("comparison_active_v1"):
         columns={
             "keyword": "Keyword or phrase",
             "company": "Company",
-            "app_id": "Package ID",
-            "url": "Play Store URL",
+            "app_id": "Profile ID" if is_google_business else "Package ID",
+            "url": "Google Business URL" if is_google_business else "Play Store URL",
             "reviews": "Reviews containing it",
         }
     )
@@ -1192,8 +1412,8 @@ if is_play_store and st.session_state.get("comparison_active_v1"):
     keyword_table_columns = [
         "Keyword or phrase",
         "Company",
-        "Package ID",
-        "Play Store URL",
+        "Profile ID" if is_google_business else "Package ID",
+        "Google Business URL" if is_google_business else "Play Store URL",
         "Reviews containing it",
     ]
     with positive_keyword_tab:
@@ -1224,7 +1444,7 @@ if is_play_store and st.session_state.get("comparison_active_v1"):
             )
 
     comparison_keyword_query = st.text_input(
-        "Search a keyword to see matching reviews for every company",
+        "Search a keyword to see matching reviews for every profile" if is_google_business else "Search a keyword to see matching reviews for every company",
         key="comparison_keyword_search_v1",
         placeholder="For example: refund pending, excellent, or service nahi mili",
     )
@@ -1240,8 +1460,8 @@ if is_play_store and st.session_state.get("comparison_active_v1"):
             search_summaries.append(
                 {
                     "Company": company["label"],
-                    "Package ID": company["app_id"],
-                    "Play Store URL": company["app_url"],
+                    ("Profile ID" if is_google_business else "Package ID"): company["app_id"],
+                    ("Google Business URL" if is_google_business else "Play Store URL"): company["app_url"],
                     "Matching reviews": len(matches),
                 }
             )
