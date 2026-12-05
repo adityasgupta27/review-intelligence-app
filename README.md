@@ -77,6 +77,12 @@ On the dashboard service, configure `REVIEW_DB_BACKEND=supabase`, `SUPABASE_DB_U
 
 The scraper image includes headless Chromium. Railway's free service memory limits may be too small for Chromium scraping or for loading the local sentiment model; monitor deployment logs and usage. Google may limit or block scraping, and the scraper service must be restarted or redeployed after configuration changes.
 
+## Deploying both services on Oracle Always Free
+
+The `deploy/oracle` folder contains a single-VM Docker Compose setup for Oracle's Linux ARM64 A1 Always Free instance. It runs the dashboard, Google Business scraper, and Caddy HTTPS gateway together. Only the gateway publishes ports 80 and 443; the scraper stays private to the Docker network. Caddy also protects the dashboard with a username and password. Supabase remains the durable review database, while Docker volumes persist the scraper database, downloaded sentiment model, and TLS certificates.
+
+Follow [`deploy/oracle/README.md`](deploy/oracle/README.md) for the VM, DNS, secrets, and launch steps. Create an A1.Flex VM only within Oracle's Always Free allowance. The dashboard image uses CPU PyTorch and downloads the MuRIL model on first use, so the first build and first analysis take longer. The scraper repository's `testing` branch pins SeleniumBase 4.57.1 for Linux ARM64 driver support. Browser startup on the actual Oracle VM still needs verification after deployment. Google can change or block the pages the scraper relies on.
+
 ## Run in VS Code
 
 Open the project folder in VS Code, select **Terminal → New Terminal**, then run:

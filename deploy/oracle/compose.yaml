@@ -1,0 +1,73 @@
+services:
+  dashboard:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      REVIEW_DB_BACKEND: supabase
+      SUPABASE_DB_URL: ${SUPABASE_DB_URL:?Set SUPABASE_DB_URL in deploy/oracle/.env}
+      GOOGLE_BUSINESS_API_URL: http://scraper:8000
+      GOOGLE_BUSINESS_API_KEY: ${GOOGLE_BUSINESS_API_KEY:-}
+      HF_HOME: /models
+    volumes:
+      - model-cache:/models
+    depends_on:
+      scraper:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=4)"
+      interval: 30s
+      timeout: 5s
+      start_period: 120s
+      retries: 3
+
+  scraper:
+    build:
+      context: ../../../google-reviews-scraper-pro
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      PORT: "8000"
+      SCRAPER_DB_PATH: /data/reviews.db
+    volumes:
+      - scraper-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=4)"
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+  gateway:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in deploy/oracle/.env}
+      DASHBOARD_USER: ${DASHBOARD_USER:?Set DASHBOARD_USER in deploy/oracle/.env}
+      DASHBOARD_PASSWORD_HASH: ${DASHBOARD_PASSWORD_HASH:?Set DASHBOARD_PASSWORD_HASH in deploy/oracle/.env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      dashboard:
+        condition: service_healthy
+
+volumes:
+  scraper-data:
+  model-cache:
+  caddy-data:
+  caddy-config:
